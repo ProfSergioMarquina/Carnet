@@ -642,13 +642,27 @@
         ta.style.opacity = '0';
         document.body.appendChild(ta);
         ta.select();
+        // execCommand renvoie false, sans lever d'exception, quand la copie est
+        // refusée : « Copié » s'affichait alors à tort.
+        let ok = false;
         try {
-          document.execCommand('copy');
-          this.toast('Copié dans le presse-papiers', 'success');
+          ok = document.execCommand('copy');
         } catch {
-          this.toast('Copie impossible', 'error');
+          ok = false;
         }
         ta.remove();
+        this.toast(ok ? 'Copié dans le presse-papiers' : 'Copie impossible', ok ? 'success' : 'error');
+      },
+
+      /**
+       * Contenu d'un [[lien]] vers la note « title » (de slug « slug »). « [ »,
+       * « ] » et « | » ne peuvent pas figurer dans la cible d'un lien :
+       * « [[Budget | 2027]] » visait « Budget » et « [[[Brouillon] Plan]] »
+       * n'était pas un lien. Le lien vise alors le slug et affiche le titre.
+       */
+      wikiLinkText(title, slug) {
+        const t = String(title || '').trim();
+        return /[[\]|]/.test(t) ? `${slug || this.slugify(t)}|${t.replace(/[[\]]/g, '').trim() || t}` : t;
       },
       priorityBadge(p) {
         if (p === 1) return '<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-rose-50 text-rose-700 border border-rose-200/80 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/60 tabular-nums">P1</span>';
@@ -784,6 +798,9 @@
           tx.objectStore(this.STORE_NAME).delete(key);
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error);
+          // Transaction annulée sans erreur de requête (quota, fermeture de la
+          // connexion) : la promesse restait sinon en suspens pour toujours.
+          tx.onabort = () => reject(tx.error || new Error('Transaction IndexedDB annulée'));
         });
       },
 
@@ -804,6 +821,7 @@
           };
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('Transaction IndexedDB annulée'));
         });
       },
 
@@ -1909,12 +1927,14 @@
        */
       parseFrontmatter(content) {
         const text = String(content || '');
-        const m = text.match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
+        // Le bloc peut être vide (« --- » puis « --- ») : il était sinon affiché
+        // comme deux traits horizontaux.
+        const m = text.match(/^---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/);
         if (!m) return { data: {}, lines: 0 };
         const unq = (v) => String(v).trim().replace(/^(["'])(.*)\1$/, '$2');
         const data = {};
         let lastKey = null;
-        m[1].split(/\r?\n/).forEach(line => {
+        (m[1] || '').split(/\r?\n/).forEach(line => {
           if (!line.trim() || line.trim().startsWith('#')) return;
           const item = line.match(/^\s*-\s+(.*)$/);
           if (item && lastKey) {
@@ -1938,7 +1958,20 @@
       },
 
       parseTaskText(raw) {
-        let text = raw.trim();
+        // Code, liens, images et adresses web sont mis de côté le temps de
+        // l'analyse : un « # », un « @date » ou un « !1 » qu'ils contiennent
+        // n'est ni une étiquette, ni une date, ni une priorité. Auparavant
+        // « [[Réunion #3]] » ou « https://site/page#partie » perdaient leur fin,
+        // prise pour une étiquette, et la ligne réécrite quand la tâche était
+        // cochée depuis la liste cassait le lien. Comme dans le texte de la note,
+        // une étiquette suit aussi un espace (« C#7 » n'en contient pas).
+        const kept = [];
+        const keep = (s) => `\u0000${kept.push(s) - 1}\u0000`;
+        let text = String(raw).replace(/\u0000/g, '').trim()
+          .replace(/`[^`\n]+`/g, keep)
+          .replace(/!?\[\[[^\]]+\]\]/g, keep)
+          .replace(/!?\[[^\]]*\]\([^)\s]+(?:\s+"[^"]*")?\)/g, keep)
+          .replace(/https?:\/\/[^\s\u0000]+/gi, keep);
         let due_date = null;
         let scheduled_date = null;
         let priority = 2;
@@ -1959,13 +1992,12 @@
           priority = parseInt(prioMatch[1], 10);
           text = text.replace(prioMatch[0], '');
         }
-        const tagRe = /#([a-zA-ZÀ-ÿ0-9_-]+(?:\/[a-zA-ZÀ-ÿ0-9_-]+)*)/g;
-        let tm;
-        while ((tm = tagRe.exec(text)) !== null) {
-          tags.push(tm[1].toLowerCase());
-        }
-        text = text.replace(tagRe, '').replace(/\s+/g, ' ').trim();
-        return { title: text || raw.trim(), due_date, scheduled_date, priority, tags };
+        text = text.replace(/(^|\s)#([a-zA-ZÀ-ÿ0-9_-]+(?:\/[a-zA-ZÀ-ÿ0-9_-]+)*)/g, (m, space, tag) => {
+          tags.push(tag.toLowerCase());
+          return space;
+        });
+        const title = text.replace(/\s+/g, ' ').trim().replace(/\u0000(\d+)\u0000/g, (m, i) => kept[Number(i)]);
+        return { title: title || String(raw).trim(), due_date, scheduled_date, priority, tags };
       },
 
       TASK_LINE_RE: /^(\s*[-*]\s+\[)([ xX])(\]\s+)(.+)$/,
@@ -2139,7 +2171,9 @@
             const external = /^(https?:|mailto:)/i.test(href);
             return stash(`<a href="${Utils.esc(href)}" class="md-link"${external ? ' target="_blank" rel="noopener noreferrer"' : ''}${title ? ` title="${Utils.esc(title)}"` : ''}>${emphasis(Utils.esc(label))}</a>`);
           });
-          s = s.replace(/(^|[\s(])(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g, (_, pre, url) =>
+          // Le jeton \u0000N\u0000 d'un code ou d'un lien accolé n'appartient pas à
+          // l'adresse : avalé, il ressortait en caractères nuls dans le lien.
+          s = s.replace(/(^|[\s(])(https?:\/\/[^\s<>()\u0000]+[^\s<>().,;:!?'"\u0000])/g, (_, pre, url) =>
             pre + stash(`<a href="${Utils.esc(url)}" class="md-link" target="_blank" rel="noopener noreferrer">${Utils.esc(url)}</a>`));
           s = emphasis(Utils.esc(s));
           s = s.replace(/(^|\s)#([a-zA-ZÀ-ÿ0-9_-]+(?:\/[a-zA-ZÀ-ÿ0-9_-]+)*)/g,
@@ -2338,7 +2372,7 @@
 
         if (existingBuffer && existingBuffer.byteLength > 0) {
           const db = new this.SQL.Database(new Uint8Array(existingBuffer));
-          db.run('PRAGMA foreign_keys = ON;');
+          this.prepareConnection(db);
           this.assertCarnetSchema(db);
           this.ensureSyncSchemaOn(db);
           this.instance = db;
@@ -2363,8 +2397,31 @@
        */
       exportBytes(db = this.instance) {
         const bytes = db.export();
-        db.run('PRAGMA foreign_keys = ON;');
+        this.prepareConnection(db);
         return bytes;
+      },
+
+      /** Réglages d'une connexion, à rétablir après chaque export() (voir exportBytes). */
+      prepareConnection(db) {
+        db.run('PRAGMA foreign_keys = ON;');
+        this.registerFunctions(db);
+        return db;
+      },
+
+      /**
+       * lower() et LIKE de SQLite n'ignorent la casse que pour l'ASCII : « été »
+       * ne trouvait pas « Été », ni « [[éc » la note « École » (ce sql.js n'a pas
+       * FTS5, la recherche passe toujours par LIKE). lower() est donc redéfinie
+       * en JavaScript pour toutes les lettres ; aucune vue, aucun index ni
+       * déclencheur de la base ne l'utilise, le fichier reste lisible ailleurs.
+       * Une connexion où elle manquerait garde simplement l'ancien comportement.
+       */
+      registerFunctions(db) {
+        try {
+          db.create_function('lower', (s) => (s === null || s === undefined ? s : String(s).toLowerCase()));
+        } catch (err) {
+          console.warn('Fonction lower() Unicode non enregistrée :', err);
+        }
       },
 
       replaceInstance(nextDb) {
@@ -2407,7 +2464,7 @@
       loadFromUint8(uint8, { skipAutoPush = false } = {}) {
         const nextDb = new this.SQL.Database(uint8);
         try {
-          nextDb.run('PRAGMA foreign_keys = ON;');
+          this.prepareConnection(nextDb);
           this.assertCarnetSchema(nextDb);
           this.ensureSyncSchemaOn(nextDb);
         } catch (err) {
@@ -2493,6 +2550,20 @@
         if (!hadAliases && this.allOn(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'notes'").length) {
           this.allOn(db, "SELECT id, content, folder_id FROM notes WHERE content LIKE '---%'").forEach(n => {
             this.syncNoteMetadataOn(db, n.id, n.content, n.folder_id);
+          });
+        }
+
+        // Titres de tâches Markdown lus par une version antérieure de l'analyse
+        // (un « # » dans un [[lien]], une adresse ou du code devenait une
+        // étiquette) : sans resynchronisation, cocher la tâche depuis la liste ne
+        // retrouvait plus sa ligne. Aucune écriture si tous les titres concordent.
+        if (this.allOn(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'tasks'").length) {
+          this.allOn(db, "SELECT id, content, folder_id FROM notes n WHERE EXISTS (SELECT 1 FROM tasks t WHERE t.note_id = n.id AND t.source = 'markdown')").forEach(n => {
+            const stored = this.allOn(db, "SELECT title FROM tasks WHERE note_id = ? AND source = 'markdown' ORDER BY position", [n.id]).map(r => r.title);
+            const parsed = Markdown.extractMetadata(String(n.content || '')).tasks.map(t => t.title);
+            if (stored.length !== parsed.length || stored.some((t, i) => t !== parsed[i])) {
+              this.syncNoteMetadataOn(db, n.id, String(n.content || ''), n.folder_id);
+            }
           });
         }
 
@@ -2594,6 +2665,7 @@
       `,
 
       createSchemaOn(db) {
+        this.registerFunctions(db);
         db.run(`
           PRAGMA foreign_keys = ON;
 
@@ -2977,11 +3049,16 @@
         const sources = this.all('SELECT DISTINCT n.id, n.content, n.folder_id FROM links l JOIN notes n ON n.id = l.source_id WHERE l.target_slug = ? AND n.id != ?', [oldSlug, id]);
         this.run('UPDATE notes SET slug = ? WHERE id = ?', [desired, id]);
         const now = Utils.nowIso();
+        // Titre avec « [ », « ] » ou « | » : les liens réécrits visent le slug
+        // (voir Utils.wikiLinkText) ; ils étaient sinon tous cassés par le renommage.
+        const [newTarget, label] = Utils.wikiLinkText(note.title, desired).split(/\|(.*)/s);
         sources.forEach(src => {
           // Le code (blocs ``` et `code` en ligne) n'est pas réécrit : un [[lien]]
           // qui y est cité est du texte littéral, ignoré aussi à l'extraction des liens.
           const rewritten = src.content.replace(/(```[\s\S]*?```|`[^`\n]+`)|\[\[([^\]|]+)(\|[^\]]+)?\]\]/g, (whole, code, target, alias) =>
-            !code && Utils.slugify(target.trim()) === oldSlug ? `[[${note.title}${alias || ''}]]` : whole);
+            !code && Utils.slugify(target.trim()) === oldSlug
+              ? `[[${newTarget}${alias || (label !== undefined ? `|${label}` : '')}]]`
+              : whole);
           if (rewritten !== src.content) {
             this.run('UPDATE notes SET content = ?, updated_at = ? WHERE id = ?', [rewritten, now, src.id]);
             this.syncNoteMetadataOn(this.instance, src.id, rewritten, src.folder_id);
@@ -3432,6 +3509,12 @@
 
         // Recherche SQL (LIKE) avec opérateurs : % et _ saisis sont littéraux.
         const likeOf = (v) => `%${String(v).replace(/[\\%_]/g, '\\$&')}%`;
+        // LIKE n'ignore la casse que pour l'ASCII : pour un mot qui contient
+        // d'autres lettres (« été »), les deux côtés passent par lower(),
+        // redéfinie pour tout l'Unicode (voir registerFunctions).
+        const likeCond = (col, v) => (/[^\x00-\x7f]/.test(v)
+          ? `lower(${col}) LIKE lower(?) ESCAPE '\\'`
+          : `${col} LIKE ? ESCAPE '\\'`);
         const where = [];
         const params = [];
         let archived = '0';
@@ -3469,17 +3552,25 @@
               break;
             }
             case 'titre':
-              cond = "n.title LIKE ? ESCAPE '\\'";
+              cond = likeCond('n.title', t.value);
               p.push(likeOf(t.value));
               break;
             case 'avant':
-              cond = 'substr(n.updated_at, 1, 10) <= ?';
-              p.push(t.value.slice(0, 10));
+            case 'apres': {
+              // Jour local, celui qu'affiche Carnet : updated_at est en heure
+              // universelle, et une note modifiée à 0 h 30 le 10 décembre (heure
+              // de Paris) était comptée au 9.
+              const before = t.key === 'avant';
+              const d = /^(\d{4})-(\d{2})-(\d{2})$/.exec(t.value.trim());
+              if (d) {
+                cond = before ? 'n.updated_at < ?' : 'n.updated_at >= ?';
+                p.push(new Date(Number(d[1]), Number(d[2]) - 1, Number(d[3]) + (before ? 1 : 0)).toISOString());
+              } else {
+                cond = before ? 'substr(n.updated_at, 1, 10) <= ?' : 'substr(n.updated_at, 1, 10) >= ?';
+                p.push(t.value.slice(0, 10));
+              }
               break;
-            case 'apres':
-              cond = 'substr(n.updated_at, 1, 10) >= ?';
-              p.push(t.value.slice(0, 10));
-              break;
+            }
             case 'a': {
               const v = t.value.toLowerCase();
               if (/^t[âa]che/.test(v)) cond = 'EXISTS (SELECT 1 FROM tasks tk WHERE tk.note_id = n.id)';
@@ -3493,7 +3584,7 @@
               archived = /^(tout|toutes|all)$/i.test(t.value) ? 'all' : /^(non|no|0)$/i.test(t.value) ? '0' : '1';
               return;
             default:
-              cond = "(n.title LIKE ? ESCAPE '\\' OR n.content LIKE ? ESCAPE '\\')";
+              cond = `(${likeCond('n.title', t.value)} OR ${likeCond('n.content', t.value)})`;
               p.push(likeOf(t.value), likeOf(t.value));
           }
           if (!cond) return;
@@ -3565,6 +3656,8 @@
         const merged = new this.SQL.Database();
 
         try {
+          this.registerFunctions(loc);
+          this.registerFunctions(rem);
           this.ensureSyncSchemaOn(loc);
           this.ensureSyncSchemaOn(rem);
           this.createSchemaOn(merged);
@@ -4753,12 +4846,14 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         this.status = 'syncing';
         this.updateUI();
         let retry = false;
+        let startCounter = Storage.changeCounter;
 
         try {
           // Version locale relue maintenant : les modifications faites après
           // l'apparition du conflit (modale « Décider plus tard ») étaient perdues.
           App.flushEditor();
           await Storage.flushSave({ skipAutoPush: true });
+          startCounter = Storage.changeCounter;
 
           if (choice === 'merge') {
             const freshLocal = DB.exportBytes();
@@ -4828,14 +4923,22 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           Utils.toast(msg, 'error');
         } finally {
           this.syncing = false;
+          let reschedule = false;
           if (retry) {
             this.pendingConflict = null;
             this.status = 'dirty';
             this.addLog('warn', 'Le fichier distant a encore changé pendant la résolution — nouvelle synchronisation.');
             Utils.toast('Le fichier distant a changé entre-temps : nouvelle synchronisation…', 'warn');
             setTimeout(() => this.sync({ mode: 'manual', silent: false }), 0);
+          } else if (Storage.changeCounter !== startCounter && this.status === 'synced') {
+            // Saisie faite pendant l'envoi (la fenêtre est déjà fermée) : pendant
+            // la résolution, l'envoi automatique est ignoré ; sans cette reprise,
+            // elle restait sur ce poste avec un état « synchronisé » trompeur.
+            this.status = 'dirty';
+            reschedule = true;
           }
           this.updateUI();
+          if (reschedule) this.scheduleAutoPush();
         }
       },
 
@@ -4943,14 +5046,28 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
       REMOTE_KEY: 'pkm_backup_remote_day_v1',
       lastAt: null,
       busy: false,
+      queue: Promise.resolve(),
 
       async list() {
         return (await Storage.getItem(this.INDEX_KEY)) || [];
       },
 
-      async create(bytes, reason = 'Automatique') {
+      /**
+       * Les copies sont créées l'une après l'autre. Deux créations simultanées
+       * (copie automatique lancée par un enregistrement et copie « Avant
+       * fusion »…) lisaient le même index : l'une des deux en disparaissait et
+       * ses octets restaient dans IndexedDB sans jamais être supprimés.
+       */
+      create(bytes, reason = 'Automatique') {
+        const run = this.queue.then(() => this.createNow(bytes, reason));
+        this.queue = run.catch(() => {});
+        return run;
+      },
+
+      async createNow(bytes, reason) {
         const savedAt = Utils.nowIso();
-        const key = 'auto_backup_' + savedAt;
+        // Suffixe unique : deux copies de la même milliseconde partageaient la clé.
+        const key = `auto_backup_${savedAt}_${Utils.uuid().slice(0, 8)}`;
         await Storage.putItem(key, bytes);
         let idx = await this.list();
         idx.unshift({ key, savedAt, size: bytes.byteLength, reason });
@@ -5444,9 +5561,9 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           const q = m[1].trim().toLowerCase();
           const like = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
           const items = DB.all(`
-            SELECT title FROM notes WHERE archived = 0 AND lower(title) LIKE ? ESCAPE '\\'
+            SELECT title, slug FROM notes WHERE archived = 0 AND lower(title) LIKE ? ESCAPE '\\'
             ORDER BY CASE WHEN lower(title) LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END, updated_at DESC LIMIT 8
-          `, [like, `${q.replace(/[\\%_]/g, '\\$&')}%`]).map(r => ({ label: r.title, value: r.title }));
+          `, [like, `${q.replace(/[\\%_]/g, '\\$&')}%`]).map(r => ({ label: r.title, value: r.title, slug: r.slug }));
           if (q && !items.some(i => i.value.toLowerCase() === q)) items.push({ label: `Créer « ${m[1].trim()} »`, value: m[1].trim(), isNew: true });
           return this.openAc(el, 'link', pos - m[1].length, items);
         }
@@ -5508,7 +5625,8 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         if (!item) return;
         if (ac.kind === 'link') {
           const hasClose = el.value.slice(pos, pos + 2) === ']]';
-          this.replaceRange(el, ac.start, pos, item.value + (hasClose ? '' : ']]'));
+          const text = item.isNew ? item.value : Utils.wikiLinkText(item.value, item.slug);
+          this.replaceRange(el, ac.start, pos, text + (hasClose ? '' : ']]'));
           if (hasClose) el.setSelectionRange(el.selectionStart + 2, el.selectionStart + 2);
         } else {
           const nextCh = el.value.charAt(pos);
@@ -8002,10 +8120,13 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           Utils.toast('Mention introuvable', 'warn');
           return;
         }
-        const len = targetTitle.trim().length;
-        const original = src.content.slice(at, at + len);
-        const link = original === targetTitle.trim() ? `[[${original}]]` : `[[${targetTitle.trim()}|${original}]]`;
-        const updated = src.content.slice(0, at) + link + src.content.slice(at + len);
+        const title = targetTitle.trim();
+        const original = src.content.slice(at, at + title.length);
+        // Titre avec « [ », « ] » ou « | » : le lien vise le slug (Utils.wikiLinkText).
+        const slug = DB.get('SELECT slug FROM notes WHERE id = ? AND title = ?', [this.state.activeNoteId, title])?.slug;
+        const [target] = Utils.wikiLinkText(title, slug).split(/\|(.*)/s);
+        const link = original === target ? `[[${original}]]` : `[[${target}|${original.replace(/[[\]]/g, '') || target}]]`;
+        const updated = src.content.slice(0, at) + link + src.content.slice(at + title.length);
         DB.updateNote(sourceNoteId, { content: updated }, true);
         Utils.toast('Mention convertie en WikiLink', 'success');
         this.renderAll();
@@ -9021,9 +9142,10 @@ respond @options 204`
         const saved = DB.all('SELECT id, name, query FROM saved_searches ORDER BY name')
           .map(r => ({ label: `Recherche : ${r.name}`, hint: 'Enregistrée', action: () => this.runSearch(r.query) }));
 
-        // « % » et « _ » saisis sont cherchés tels quels (jokers LIKE échappés).
+        // « % » et « _ » saisis sont cherchés tels quels (jokers LIKE échappés) ;
+        // lower() (Unicode, voir DB.registerFunctions) : « éc » trouve « École ».
         const notes = (q
-          ? DB.all("SELECT id, title, archived FROM notes WHERE title LIKE ? ESCAPE '\\' ORDER BY archived ASC, updated_at DESC LIMIT 30", ['%' + raw.replace(/[\\%_]/g, '\\$&') + '%'])
+          ? DB.all("SELECT id, title, archived FROM notes WHERE lower(title) LIKE lower(?) ESCAPE '\\' ORDER BY archived ASC, updated_at DESC LIMIT 30", ['%' + raw.replace(/[\\%_]/g, '\\$&') + '%'])
           : DB.all('SELECT id, title, archived FROM notes WHERE archived = 0 ORDER BY updated_at DESC LIMIT 30'))
           .map(n => ({ label: n.title, hint: n.archived ? 'Note archivée' : 'Note', action: () => this.openNote(n.id) }));
 
@@ -9512,8 +9634,11 @@ respond @options 204`
             let archived = false;
             if (dirs[0] === '_Archives') { archived = true; dirs = dirs.slice(1); }
             const title = parts[parts.length - 1].replace(/\.(md|markdown|txt)$/i, '').trim() || 'Sans titre';
+            // Adresse d'image avec parenthèses équilibrées (« image%20(1).png »,
+            // telle que l'écrivent l'export zip et Obsidian) : coupée à la
+            // première « ) », l'image n'était pas retrouvée.
             let content = texts[i]
-              .replace(/!\[([^\]]*)\]\(([^)\s]+)(\s+"[^"]*")?\)/g, (m, alt, url) => {
+              .replace(/!\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))+)(\s+"[^"]*")?\)/g, (m, alt, url) => {
                 if (/^(https?:|data:|att:)/i.test(url)) return m;
                 const id = attFor(url);
                 return id ? `![${alt}](att:${id})` : m;
@@ -9725,12 +9850,17 @@ respond @options 204`
       },
 
       exportNoteMd(noteId) {
+        // Saisie pas encore enregistrée (délai de frappe) : elle manquait au fichier.
+        this.flushEditor();
         const note = DB.get('SELECT * FROM notes WHERE id = ?', [noteId]);
         if (!note) return;
         Storage.downloadBlob(new Blob([note.content], { type: 'text/markdown;charset=utf-8' }), `${note.slug}.md`);
       },
 
       exportIcs() {
+        if (!DB.instance) return;
+        // Tâches tapées dans la note ouverte : elles n'existent qu'une fois la note enregistrée.
+        this.flushEditor();
         const tasks = DB.all("SELECT * FROM tasks WHERE due_date IS NOT NULL AND status NOT IN ('cancelled') ORDER BY due_date ASC");
         // RFC 5545 : échappement de \ ; , et des retours à la ligne dans les textes,
         // et repli des lignes à 75 octets (les titres longs ou accentués étaient

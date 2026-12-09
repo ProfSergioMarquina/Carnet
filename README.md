@@ -439,3 +439,64 @@ Fichiers ajoutés : `serveur.py`, `lancer-carnet.bat` et
 - Avec une version de sql.js incluant FTS5, une recherche sans résultat ne
   tentait pas la recherche par sous-chaîne (« seau » ne trouvait pas
   « réseau »).
+
+## Corrections de la troisième relecture
+
+**Tâches**
+
+- Un `#` dans un `[[lien]]`, une adresse web ou du code (`[[Réunion #3]]`,
+  `https://site/page#partie`, `` `a #b` ``), ou collé à un mot (`C#7`),
+  était lu comme une étiquette de la tâche ; une date `@…` ou une priorité
+  `!…` placée dans un lien, comme celles de la tâche. Cocher la tâche depuis
+  la liste ou le tableau réécrivait alors sa ligne et cassait le lien
+  (`[[Réunion ]] #3`). Les titres déjà enregistrés sont recalculés à
+  l'ouverture de la base.
+
+**Recherche**
+
+- Le sql.js fourni n'inclut pas FTS5 : la recherche passe toujours par
+  `LIKE`, qui n'ignore la casse que pour les lettres sans accent. « école »
+  ne trouvait pas « École », ni « été » la note « Été indien » ; la palette
+  de commandes et l'autocomplétion `[[` non plus. La fonction `lower()` de
+  SQLite est redéfinie pour toutes les lettres (aucune vue ni aucun index ne
+  l'utilise : la base reste lisible par d'autres outils).
+- `avant:` et `apres:` comparaient la date en heure universelle : une note
+  modifiée à 0 h 30 était comptée la veille.
+
+**Notes**
+
+- Une adresse immédiatement suivie de code en ligne
+  (`` https://exemple.fr`code` ``) perdait le code, et le lien contenait des
+  caractères nuls.
+- Un bloc de propriétés vide (`---` puis `---`) s'affichait comme deux traits.
+- Renommer une note en un titre contenant `|`, `[` ou `]` cassait tous les
+  liens qui y menaient (`[[Budget | 2027]]` visait « Budget »). Ces liens,
+  comme ceux de l'autocomplétion et de « Convertir en [[lien]] », visent
+  désormais le slug de la note : `[[budget-2027|Budget | 2027]]`.
+- L'export d'une note en `.md` et de l'échéancier en `.ics` oubliait la saisie
+  des dernières secondes.
+- Import : une image dont le nom contient des parenthèses (`image (1).png`,
+  écrite `image%20(1).png` par l'export zip ou par Obsidian) n'était pas reprise.
+
+**Sauvegardes et synchronisation**
+
+- Deux sauvegardes automatiques simultanées (copie après un enregistrement et
+  copie « Avant fusion »…) se disputaient la liste : l'une disparaissait, et
+  son contenu restait dans le navigateur sans jamais être effacé. Elles sont
+  créées l'une après l'autre, sous des noms uniques.
+- Une transaction IndexedDB annulée pendant une suppression laissait
+  l'opération (et donc les sauvegardes suivantes) en attente pour toujours.
+- Après la résolution d'un conflit WebDAV, une saisie faite pendant l'envoi
+  restait sur ce poste avec l'état « synchronisé » : elle est maintenant
+  envoyée à son tour.
+- « Copié dans le presse-papiers » s'affichait même quand le navigateur
+  refusait la copie.
+
+**Serveur local (`serveur.py`)**
+
+- L'adresse affichée et ouverte était toujours `http://127.0.0.1:…`, même
+  avec `--hote 127.0.0.2`, une adresse du réseau local ou `::` : la page
+  restait injoignable. Un second lancement ne retrouvait pas non plus le
+  serveur déjà en marche et en démarrait un autre sur le même fichier.
+- L'élagage des copies de sécurité supprimait d'abord la copie `…-2.sqlite`,
+  pourtant la plus récente de deux copies faites dans la même seconde.
