@@ -12,7 +12,8 @@ fonctionne entièrement dans le navigateur, en un seul fichier (`index.html`) :
 ## Utilisation
 
 Ouvrir `index.html` dans un navigateur récent (double-clic, `file://`), ou
-déposer le fichier **avec le dossier `vendor/`** sur un serveur web ou WebDAV.
+déposer le fichier **avec les dossiers `vendor/` et `icons/`** (et
+`manifest.webmanifest`, `sw.js` pour l'installation) sur un serveur web ou WebDAV.
 L'application ne fait aucune requête vers Internet : seule la synchronisation
 WebDAV, si vous la configurez, contacte votre serveur.
 
@@ -20,6 +21,88 @@ Pour la synchronisation, le serveur WebDAV doit autoriser le CORS
 (`GET, HEAD, PUT, PROPFIND, OPTIONS`) et exposer `ETag` et `Last-Modified` ;
 des exemples Nginx, Apache et Caddy se trouvent dans la fenêtre des paramètres
 WebDAV.
+
+## Fonctionnalités
+
+**Notes et Markdown**
+
+- Syntaxe étendue : liens externes et URL nues, ~~barré~~, titres H1–H6,
+  listes imbriquées, citations sur plusieurs lignes, encadrés
+  `> [!note]` / `[!tip]` / `[!warning]` / `[!danger]`… (repliables avec `-`).
+- **Propriétés** en tête de note (frontmatter `---`) : affichées dans l'aperçu
+  et l'inspecteur, cliquables pour filtrer ; `aliases:` rend une note joignable
+  par `[[Alias]]`, `tags:` s'ajoute aux étiquettes.
+- **Images** collées ou déposées dans l'éditeur, stockées dans la base
+  (table `attachments`, 8 Mo max par image) et synchronisées ; vue
+  « Pièces jointes » dans l'hygiène.
+- **Transclusion** : `![[Autre note]]` inclut le contenu d'une note.
+- Éditeur : Ctrl+B / Ctrl+I, Tab / Maj+Tab pour indenter, continuation des
+  listes et cases à cocher, autocomplétion de `[[` (notes et alias) et `#`.
+- **Note du jour** (Ctrl+Maj+D) dans un dossier « Journal », navigation
+  jour précédent / suivant.
+- **Modèles** : les notes d'un dossier racine « Modèles » ; variables
+  `{{titre}}`, `{{date}}`, `{{date_longue}}`, `{{heure}}`, `{{dossier}}`,
+  `{{veille}}`, `{{lendemain}}`. Les cases à cocher d'un modèle ne créent pas
+  de tâches.
+- **Archives** : une note archivée sort des listes, de la recherche et des
+  orphelines sans être supprimée.
+- **Comparaison de révisions** (différences ligne à ligne) avant restauration.
+
+**Organisation et recherche**
+
+- Glisser-déposer des notes vers un dossier ou la boîte de réception, des
+  dossiers pour les réordonner ou les déplacer (4 niveaux au plus).
+- Étiquettes hiérarchiques (`#projet/alpha`) affichées en arbre ; filtrer sur
+  `#projet` inclut ses sous-étiquettes.
+- Recherche avancée : `tag:`, `dossier:`, `prop:clé=valeur`, `titre:`,
+  `avant:AAAA-MM-JJ`, `apres:`, `a:tâche` / `a:ouverte` / `a:lien` / `a:image`,
+  `archive:oui|tout`, `-exclure`, `"expression exacte"`. Les recherches peuvent
+  être enregistrées dans la barre latérale.
+
+**Tâches**
+
+- Calendrier **semaine** et **mois** dans l'échéancier ; glisser une tâche sur
+  un jour la replanifie.
+- Récurrences avancées : tous les N jours / semaines / mois / ans, jours
+  ouvrés, « le 2e mardi » ou « le dernier vendredi du mois », « N jours après
+  achèvement ».
+- Sélection multiple et actions groupées (statut, priorité, dossier,
+  report +1 j / +7 j, échéance, suppression) ; tri manuel par glisser-déposer ;
+  glisser entre les colonnes du tableau change le statut.
+- **Rappels** par notifications du navigateur (tâches du jour et en retard,
+  onglet ouvert).
+- Vue **Statistiques** : tâches terminées et notes créées par semaine, série
+  de jours actifs, avancement par dossier racine.
+
+**Données**
+
+- Mot de passe WebDAV mémorisable **chiffré par une phrase secrète**
+  (PBKDF2 + AES-GCM), demandée une fois par session.
+- **Sauvegardes automatiques** : N versions dans le navigateur (intervalle
+  réglable, restauration et téléchargement dans *Réglages*) et, en option, une
+  copie quotidienne tournante sur 7 jours à côté du fichier WebDAV
+  (`carnet.backup-lun.sqlite`…).
+- **Export Markdown** en `.zip` (arborescence des dossiers, images dans
+  `_attachments`, archives dans `_Archives`, tâches hors notes dans
+  `_Tâches.md`) et **import** de fichiers `.md`, d'un dossier (coffre
+  Obsidian…) ou d'un `.zip`.
+- **Application installable** (PWA) lorsqu'elle est servie en HTTP(S) :
+  `manifest.webmanifest`, icônes dans `icons/` et `sw.js`, qui ne met en cache
+  que la coquille de l'application (jamais les requêtes WebDAV). Après une
+  mise à jour de `vendor/`, incrémenter `CACHE` dans `sw.js`.
+
+**Confort**
+
+- Palette de commandes enrichie (Ctrl+K), aide des raccourcis (`?`), mode
+  concentration (Ctrl+Maj+F), largeur du texte réglable, historique
+  précédent / suivant (Alt+← / Alt+→, boutons de la barre du haut, adresse
+  `#view=…` partageable).
+
+**Compatibilité** : la base est migrée automatiquement (nouvelles tables
+`attachments`, `note_aliases`, `saved_searches`, colonne
+`tasks.recurrence_rule`). Une version antérieure de Carnet qui synchronise le
+même fichier WebDAV ignore ces données et peut les effacer lors d'une fusion :
+mettre à jour toutes les machines.
 
 ## Bibliothèques embarquées
 
