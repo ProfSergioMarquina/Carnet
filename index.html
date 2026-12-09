@@ -352,21 +352,38 @@
       },
       addRecurrence(dateStr, recurrence) {
         const base = dateStr ? new Date(dateStr.slice(0, 10) + 'T12:00:00') : new Date();
+        // Ajoute des mois sans débordement (31 janv. + 1 mois = 28/29 févr., pas 2-3 mars)
+        const addMonthsClamped = (months) => {
+          const day = base.getDate();
+          base.setDate(1);
+          base.setMonth(base.getMonth() + months);
+          const lastDay = new Date(base.getFullYear(), base.getMonth() + 1, 0).getDate();
+          base.setDate(Math.min(day, lastDay));
+        };
         if (recurrence === 'daily') base.setDate(base.getDate() + 1);
         else if (recurrence === 'weekly') base.setDate(base.getDate() + 7);
-        else if (recurrence === 'monthly') base.setMonth(base.getMonth() + 1);
-        else if (recurrence === 'yearly') base.setFullYear(base.getFullYear() + 1);
+        else if (recurrence === 'monthly') addMonthsClamped(1);
+        else if (recurrence === 'yearly') addMonthsClamped(12);
         const y = base.getFullYear();
         const m = String(base.getMonth() + 1).padStart(2, '0');
         const day = String(base.getDate()).padStart(2, '0');
         return `${y}-${m}-${day}`;
       },
       slugify(str) {
-        return String(str || 'sans-titre')
+        const raw = String(str || 'sans-titre');
+        const ascii = raw
           .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-+|-+$/g, '') || 'note-' + Date.now();
+          .replace(/^-+|-+$/g, '');
+        if (ascii) return ascii;
+        // Titre sans caract\u00e8re latin (grec, cyrillique, CJK, emoji\u2026) : slug Unicode
+        // d\u00e9terministe, sinon les [[liens]] vers cette note seraient toujours bris\u00e9s.
+        return raw
+          .normalize('NFKC')
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}]+/gu, '-')
+          .replace(/^-+|-+$/g, '') || 'sans-titre';
       },
       esc(str) {
         return String(str ?? '')
@@ -524,30 +541,73 @@
       async saveBuffer(uint8Array, { skipAutoPush = false } = {}) {
         try {
           await this.putItem(this.KEY, uint8Array);
-          if (this.fileHandle) {
-            await this.writeToLinkedFile(uint8Array);
-          }
-          const time = new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-          App.updateStatus(`Enregistré · ${time}`, 'ok');
-          if (!skipAutoPush) {
-            WebDAV.markLocalDirty();
-            WebDAV.scheduleAutoPush();
-          }
         } catch (err) {
           console.error('Erreur sauvegarde IndexedDB :', err);
           App.updateStatus('Erreur sauvegarde', 'error');
+          return;
+        }
+        // Une erreur d'écriture du fichier lié ne doit ni masquer la sauvegarde
+        // IndexedDB réussie, ni bloquer l'envoi WebDAV.
+        if (this.fileHandle) {
+          try {
+            await this.writeToLinkedFile(uint8Array);
+          } catch (err) {
+            console.warn('Écriture du fichier local lié impossible :', err);
+            Utils.toast(`Fichier local lié non mis à jour : ${err.message}`, 'warn');
+          }
+        }
+        const time = new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        App.updateStatus(`Enregistré · ${time}`, 'ok');
+        if (!skipAutoPush) {
+          this.setPristine(false);
+          WebDAV.markLocalDirty();
+          WebDAV.scheduleAutoPush();
         }
       },
 
       scheduleSave() {
+        // Compteur de modifications : permet à la synchro de détecter une édition
+        // survenue pendant un transfert réseau (et de ne pas l'écraser).
+        this.changeCounter++;
         App.updateStatus('Sauvegarde locale…', 'busy');
         clearTimeout(this.saveTimer);
         this.saveTimer = setTimeout(() => {
+          this.saveTimer = null;
           if (DB.instance) {
-            const data = DB.instance.export();
-            this.saveBuffer(data);
+            this.saveBuffer(DB.exportBytes());
           }
         }, 400);
+      },
+
+      /** Annule une sauvegarde différée (la base vient d'être enregistrée autrement). */
+      cancelScheduledSave() {
+        clearTimeout(this.saveTimer);
+        this.saveTimer = null;
+      },
+
+      /** Exécute immédiatement une sauvegarde différée en attente. */
+      async flushSave({ skipAutoPush = false } = {}) {
+        if (!this.saveTimer) return;
+        this.cancelScheduledSave();
+        if (DB.instance) {
+          await this.saveBuffer(DB.exportBytes(), { skipAutoPush });
+        }
+      },
+
+      changeCounter: 0,
+
+      PRISTINE_KEY: 'pkm_local_pristine_v1',
+
+      /** Base locale « vierge » = jeu de démo généré automatiquement, jamais modifié. */
+      isPristine() {
+        try { return localStorage.getItem(this.PRISTINE_KEY) === '1'; } catch { return false; }
+      },
+
+      setPristine(value) {
+        try {
+          if (value) localStorage.setItem(this.PRISTINE_KEY, '1');
+          else localStorage.removeItem(this.PRISTINE_KEY);
+        } catch {}
       },
 
       async writeToLinkedFile(uint8Array) {
@@ -578,14 +638,17 @@
         const tags = new Set();
         const tasks = [];
 
+        // Le code (blocs ``` et `code` en ligne) n'est ni lié ni étiqueté,
+        // exactement comme dans le rendu.
+        const withoutCode = content.replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]+`/g, '');
+
         const linkRe = /\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/g;
         let m;
-        while ((m = linkRe.exec(content)) !== null) {
+        while ((m = linkRe.exec(withoutCode)) !== null) {
           const slug = Utils.slugify(m[1].trim());
           if (slug) links.add(slug);
         }
 
-        const withoutCode = content.replace(/```[\s\S]*?```/g, '');
         const tagRe = /(?:^|\s)#([a-zA-ZÀ-ÿ0-9_-]+(?:\/[a-zA-ZÀ-ÿ0-9_-]+)*)/g;
         while ((m = tagRe.exec(withoutCode)) !== null) {
           tags.add(m[1].toLowerCase());
@@ -646,6 +709,37 @@
         return { title: text || raw.trim(), due_date, scheduled_date, priority, tags };
       },
 
+      TASK_LINE_RE: /^(\s*[-*]\s+\[)([ xX])(\]\s+)(.+)$/,
+
+      /**
+       * Retrouve l'index de ligne de la n-ième tâche Markdown (hors blocs de code),
+       * dans le même ordre que extractMetadata() — c'est la colonne tasks.position.
+       */
+      findTaskLineIndex(content, ordinal) {
+        const lines = String(content || '').split('\n');
+        let inCode = false;
+        let count = 0;
+        for (let i = 0; i < lines.length; i++) {
+          if (lines[i].trim().startsWith('```')) { inCode = !inCode; continue; }
+          if (inCode) continue;
+          if (this.TASK_LINE_RE.test(lines[i])) {
+            if (count === ordinal) return i;
+            count++;
+          }
+        }
+        return -1;
+      },
+
+      /** Reconstruit le texte d'une tâche Markdown à partir de ses champs. */
+      buildTaskText({ title, due_date, scheduled_date, priority, tags }) {
+        const parts = [String(title || '').replace(/\s+/g, ' ').trim()];
+        if (due_date) parts.push('@' + due_date.slice(0, 10));
+        if (scheduled_date) parts.push('>' + scheduled_date.slice(0, 10));
+        if (priority && priority !== 2) parts.push('!' + priority);
+        (tags || []).forEach(tg => parts.push('#' + tg));
+        return parts.filter(Boolean).join(' ');
+      },
+
       extractTOC(content) {
         const toc = [];
         let inCode = false;
@@ -676,19 +770,28 @@
         };
 
         const formatInline = (raw) => {
-          let s = Utils.esc(raw);
-          s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+          // Le code en ligne et les WikiLinks sont mis de côté (jetons) AVANT
+          // l'échappement : sinon la cible du lien était échappée deux fois
+          // (« R&D » ouvrait/créait « R&amp;D »), une étiquette #x dans un lien
+          // ou du code était injectée au milieu d'un attribut HTML, et le
+          // gras/italique s'appliquait à l'intérieur du code.
+          const tokens = [];
+          const stash = (html) => `\u0000${tokens.push(html) - 1}\u0000`;
+          let s = String(raw).replace(/\u0000/g, '');
+          s = s.replace(/`([^`]+)`/g, (_, code) => stash(`<code>${Utils.esc(code)}</code>`));
+          s = s.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, target, alias) => {
+            const cleanTarget = target.trim();
+            const slug = Utils.slugify(cleanTarget);
+            const label = alias ? alias.trim() : cleanTarget;
+            const broken = !existingSlugsSet.has(slug);
+            return stash(`<span class="wikilink ${broken ? 'wikilink-broken' : ''}" data-wikilink="${Utils.esc(cleanTarget)}" title="${broken ? 'Note inexistante (cliquer pour créer)' : 'Ouvrir la note'}">${Utils.esc(label)}</span>`);
+          });
+          s = Utils.esc(s);
           s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
           s = s.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-          s = s.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, target, alias) => {
-            const slug = Utils.slugify(target.trim());
-            const label = alias ? alias.trim() : target.trim();
-            const broken = !existingSlugsSet.has(slug);
-            return `<span class="wikilink ${broken ? 'wikilink-broken' : ''}" data-wikilink="${Utils.esc(target.trim())}" title="${broken ? 'Note inexistante (cliquer pour créer)' : 'Ouvrir la note'}">${label}</span>`;
-          });
           s = s.replace(/(^|\s)#([a-zA-ZÀ-ÿ0-9_-]+(?:\/[a-zA-ZÀ-ÿ0-9_-]+)*)/g,
-            '$1<span class="md-tag" data-tag="$2">#$2</span>');
-          return s;
+            (_, pre, tag) => `${pre}<span class="md-tag" data-tag="${tag.toLowerCase()}">#${tag}</span>`);
+          return s.replace(/\u0000(\d+)\u0000/g, (_, idx) => tokens[Number(idx)]);
         };
 
         for (let i = 0; i < lines.length; i++) {
@@ -802,41 +905,86 @@
         });
 
         if (existingBuffer && existingBuffer.byteLength > 0) {
-          this.instance = new this.SQL.Database(new Uint8Array(existingBuffer));
-          this.instance.run('PRAGMA foreign_keys = ON;');
-          this.ensureSyncSchemaOn(this.instance);
+          const db = new this.SQL.Database(new Uint8Array(existingBuffer));
+          db.run('PRAGMA foreign_keys = ON;');
+          this.assertCarnetSchema(db);
+          this.ensureSyncSchemaOn(db);
+          this.instance = db;
           this.detectFts5();
         } else {
           this.instance = new this.SQL.Database();
           this.hasFts5 = this.createSchemaOn(this.instance);
           this.seedDemoData();
-          await Storage.saveBuffer(this.instance.export(), { skipAutoPush: true });
+          Storage.cancelScheduledSave();
+          await Storage.saveBuffer(this.exportBytes(), { skipAutoPush: true });
+          // Base de démo générée automatiquement : si un fichier WebDAV existe
+          // déjà, la première synchro le récupère au lieu de l'écraser.
+          Storage.setPristine(true);
         }
       },
 
+      /**
+       * sql.js ferme puis rouvre la base à chaque export() : les PRAGMA de
+       * connexion sont perdus. Sans ce rétablissement, foreign_keys repassait à 0
+       * dès la première sauvegarde et plus aucun ON DELETE CASCADE / SET NULL
+       * n'était appliqué (sous-dossiers, sous-tâches, liens et étiquettes orphelins).
+       */
+      exportBytes(db = this.instance) {
+        const bytes = db.export();
+        db.run('PRAGMA foreign_keys = ON;');
+        return bytes;
+      },
+
+      replaceInstance(nextDb) {
+        if (this.instance && this.instance !== nextDb) {
+          try { this.instance.close(); } catch {}
+        }
+        this.instance = nextDb;
+      },
+
       createEmpty() {
-        this.instance = new this.SQL.Database();
-        this.hasFts5 = this.createSchemaOn(this.instance);
-        Storage.saveBuffer(this.instance.export());
+        const db = new this.SQL.Database();
+        this.replaceInstance(db);
+        this.hasFts5 = this.createSchemaOn(db);
+        Storage.cancelScheduledSave();
+        WebDAV.resetSyncBaseline();
+        Storage.saveBuffer(this.exportBytes());
       },
 
       resetDemo() {
-        this.instance = new this.SQL.Database();
-        this.hasFts5 = this.createSchemaOn(this.instance);
+        const db = new this.SQL.Database();
+        this.replaceInstance(db);
+        this.hasFts5 = this.createSchemaOn(db);
         this.seedDemoData();
-        Storage.saveBuffer(this.instance.export());
+        Storage.cancelScheduledSave();
+        WebDAV.resetSyncBaseline();
+        Storage.saveBuffer(this.exportBytes());
+      },
+
+      /** Refuse un fichier SQLite qui n'est pas une base Carnet (sinon l'interface plante). */
+      assertCarnetSchema(db) {
+        const names = new Set(this.allOn(db, "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").map(r => r.name));
+        const missing = ['folders', 'notes', 'links', 'note_tags', 'tasks', 'task_tags', 'revisions', 'v_dashboard_kpis', 'v_today_focus', 'v_folder_progress']
+          .filter(n => !names.has(n));
+        if (missing.length) {
+          throw new Error(`ce n'est pas une base Carnet (tables manquantes : ${missing.join(', ')}).`);
+        }
       },
 
       loadFromUint8(uint8, { skipAutoPush = false } = {}) {
         const nextDb = new this.SQL.Database(uint8);
-        nextDb.run('PRAGMA foreign_keys = ON;');
-        this.ensureSyncSchemaOn(nextDb);
-        if (this.instance) {
-          try { this.instance.close(); } catch {}
+        try {
+          nextDb.run('PRAGMA foreign_keys = ON;');
+          this.assertCarnetSchema(nextDb);
+          this.ensureSyncSchemaOn(nextDb);
+        } catch (err) {
+          try { nextDb.close(); } catch {}
+          throw err;
         }
-        this.instance = nextDb;
+        this.replaceInstance(nextDb);
         this.detectFts5();
-        Storage.saveBuffer(this.instance.export(), { skipAutoPush });
+        Storage.cancelScheduledSave();
+        return Storage.saveBuffer(this.exportBytes(), { skipAutoPush });
       },
 
       detectFts5() {
@@ -867,7 +1015,67 @@
           db.run('ALTER TABLE folders ADD COLUMN updated_at TEXT;');
           db.run('UPDATE folders SET updated_at = created_at WHERE updated_at IS NULL;');
         }
+
+        // Ancienne vue v_folder_progress : les tâches sans dossier (Inbox) étaient
+        // comptées dans chaque domaine contenant au moins une note.
+        const view = this.allOn(db, "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'v_folder_progress'")[0];
+        if (view && !String(view.sql).includes('eff_folder_id')) {
+          db.run('DROP VIEW v_folder_progress;');
+          db.run(this.FOLDER_PROGRESS_VIEW_SQL);
+        }
+
+        // Réparation unique des lignes orphelines laissées par les versions
+        // précédentes (foreign_keys était désactivé après chaque export).
+        // Aucune écriture si la base est saine : les octets restent identiques.
+        if (this.allOn(db, 'PRAGMA foreign_key_check').length > 0) {
+          this.repairOrphansOn(db);
+        }
       },
+
+      repairOrphansOn(db) {
+        for (let guard = 0; guard < 8; guard++) {
+          const orphans = this.allOn(db, 'SELECT id FROM folders WHERE parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM folders)');
+          if (!orphans.length) break;
+          orphans.forEach(f => this.runOn(db, 'DELETE FROM folders WHERE id = ?', [f.id]));
+        }
+        db.run(`
+          UPDATE notes SET folder_id = NULL WHERE folder_id IS NOT NULL AND folder_id NOT IN (SELECT id FROM folders);
+          DELETE FROM tasks WHERE parent_task_id IS NOT NULL AND parent_task_id NOT IN (SELECT id FROM tasks);
+          UPDATE tasks SET folder_id = NULL WHERE folder_id IS NOT NULL AND folder_id NOT IN (SELECT id FROM folders);
+          UPDATE tasks SET note_id = NULL WHERE note_id IS NOT NULL AND note_id NOT IN (SELECT id FROM notes);
+          DELETE FROM links WHERE source_id NOT IN (SELECT id FROM notes);
+          DELETE FROM note_tags WHERE note_id NOT IN (SELECT id FROM notes);
+          DELETE FROM revisions WHERE note_id NOT IN (SELECT id FROM notes);
+          DELETE FROM task_tags WHERE task_id NOT IN (SELECT id FROM tasks);
+        `);
+      },
+
+      FOLDER_PROGRESS_VIEW_SQL: `
+          CREATE VIEW v_folder_progress AS
+          WITH RECURSIVE tree(root_id, folder_id) AS (
+            SELECT id, id FROM folders WHERE depth = 1
+            UNION ALL
+            SELECT tree.root_id, f.id FROM folders f JOIN tree ON f.parent_id = tree.folder_id
+          ),
+          task_scope AS (
+            SELECT t.id, t.status, COALESCE(t.folder_id, tn.folder_id) AS eff_folder_id
+            FROM tasks t
+            LEFT JOIN notes tn ON tn.id = t.note_id
+            WHERE t.parent_task_id IS NULL
+          )
+          SELECT
+            r.id AS folder_id,
+            r.name AS folder_name,
+            COUNT(DISTINCT n.id) AS note_count,
+            COUNT(DISTINCT CASE WHEN ts.status NOT IN ('done', 'cancelled') THEN ts.id END) AS open_tasks,
+            COUNT(DISTINCT CASE WHEN ts.status = 'done' THEN ts.id END) AS done_tasks
+          FROM folders r
+          JOIN tree ON tree.root_id = r.id
+          LEFT JOIN notes n ON n.folder_id = tree.folder_id AND n.archived = 0
+          LEFT JOIN task_scope ts ON ts.eff_folder_id = tree.folder_id
+          GROUP BY r.id, r.name
+          ORDER BY r.sort_order, r.name;
+      `,
 
       createSchemaOn(db) {
         db.run(`
@@ -1034,26 +1242,8 @@
               OR (t.scheduled_date IS NOT NULL AND substr(t.scheduled_date, 1, 10) <= date('now', 'localtime'))
             )
           ORDER BY is_overdue DESC, t.priority ASC, COALESCE(t.due_date, t.scheduled_date) ASC;
-
-          CREATE VIEW v_folder_progress AS
-          WITH RECURSIVE tree(root_id, folder_id) AS (
-            SELECT id, id FROM folders WHERE depth = 1
-            UNION ALL
-            SELECT tree.root_id, f.id FROM folders f JOIN tree ON f.parent_id = tree.folder_id
-          )
-          SELECT
-            r.id AS folder_id,
-            r.name AS folder_name,
-            COUNT(DISTINCT n.id) AS note_count,
-            COUNT(DISTINCT CASE WHEN t.parent_task_id IS NULL AND t.status NOT IN ('done', 'cancelled') THEN t.id END) AS open_tasks,
-            COUNT(DISTINCT CASE WHEN t.parent_task_id IS NULL AND t.status = 'done' THEN t.id END) AS done_tasks
-          FROM folders r
-          JOIN tree ON tree.root_id = r.id
-          LEFT JOIN notes n ON n.folder_id = tree.folder_id AND n.archived = 0
-          LEFT JOIN tasks t ON COALESCE(t.folder_id, n.folder_id) = tree.folder_id
-          GROUP BY r.id, r.name
-          ORDER BY r.sort_order, r.name;
         `);
+        db.run(this.FOLDER_PROGRESS_VIEW_SQL);
 
         try {
           db.run(`
@@ -1135,10 +1325,10 @@
         }
         const id = Utils.uuid();
         const now = Utils.nowIso();
-        this.run(
+        this.withFolderNameCheck(() => this.run(
           'INSERT INTO folders (id, name, parent_id, depth, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)',
           [id, clean, parentId, depth, now, now]
-        );
+        ));
         Storage.scheduleSave();
         return id;
       },
@@ -1146,8 +1336,19 @@
       renameFolder(id, newName) {
         const clean = newName.trim();
         if (!clean) throw new Error('Le nom du dossier est vide.');
-        this.run('UPDATE folders SET name = ?, updated_at = ? WHERE id = ?', [clean, Utils.nowIso(), id]);
+        this.withFolderNameCheck(() => this.run('UPDATE folders SET name = ?, updated_at = ? WHERE id = ?', [clean, Utils.nowIso(), id]));
         Storage.scheduleSave();
+      },
+
+      withFolderNameCheck(fn) {
+        try {
+          fn();
+        } catch (err) {
+          if (/UNIQUE constraint failed/i.test(err.message)) {
+            throw new Error('Un dossier portant ce nom existe déjà à cet emplacement.');
+          }
+          throw err;
+        }
       },
 
       deleteFolder(id) {
@@ -1212,7 +1413,16 @@
         );
         this.syncNoteMetadataOn(this.instance, id, nextContent, nextFolder);
         if (saveRevision && nextContent !== current.content) {
-          this.run('INSERT INTO revisions (note_id, content, saved_at) VALUES (?, ?, ?)', [id, nextContent, now]);
+          // Une révision par tranche de 5 min d'édition : auparavant chaque pause
+          // de frappe (450 ms) créait une révision, et les 15 conservées ne
+          // couvraient que les dernières secondes de saisie.
+          const last = this.get('SELECT id, saved_at FROM revisions WHERE note_id = ? ORDER BY id DESC LIMIT 1', [id]);
+          const lastMs = last ? Date.parse(last.saved_at) : NaN;
+          if (last && Number.isFinite(lastMs) && Date.now() - lastMs < this.REVISION_WINDOW_MS) {
+            this.run('UPDATE revisions SET content = ?, saved_at = ? WHERE id = ?', [nextContent, now, last.id]);
+          } else {
+            this.run('INSERT INTO revisions (note_id, content, saved_at) VALUES (?, ?, ?)', [id, nextContent, now]);
+          }
           this.run(`
             DELETE FROM revisions WHERE note_id = ? AND id NOT IN (
               SELECT id FROM revisions WHERE note_id = ? ORDER BY id DESC LIMIT 15
@@ -1220,6 +1430,37 @@
           `, [id, id]);
         }
         Storage.scheduleSave();
+      },
+
+      REVISION_WINDOW_MS: 5 * 60 * 1000,
+
+      /**
+       * Aligne le slug d'une note sur son titre après un renommage et réécrit les
+       * [[liens]] entrants. Auparavant le slug restait figé : [[Nouveau titre]]
+       * apparaissait brisé et un clic créait une note en double.
+       */
+      syncNoteSlug(id) {
+        const note = this.get('SELECT id, title, slug FROM notes WHERE id = ?', [id]);
+        if (!note) return false;
+        const desired = Utils.slugify(note.title);
+        if (desired === note.slug) return false;
+        if (this.get('SELECT id FROM notes WHERE slug = ? AND id != ?', [desired, id])) {
+          return false; // Titre identique à une autre note : on garde le slug actuel.
+        }
+        const oldSlug = note.slug;
+        const sources = this.all('SELECT DISTINCT n.id, n.content, n.folder_id FROM links l JOIN notes n ON n.id = l.source_id WHERE l.target_slug = ? AND n.id != ?', [oldSlug, id]);
+        this.run('UPDATE notes SET slug = ? WHERE id = ?', [desired, id]);
+        const now = Utils.nowIso();
+        sources.forEach(src => {
+          const rewritten = src.content.replace(/\[\[([^\]|]+)(\|[^\]]+)?\]\]/g, (whole, target, alias) =>
+            Utils.slugify(target.trim()) === oldSlug ? `[[${note.title}${alias || ''}]]` : whole);
+          if (rewritten !== src.content) {
+            this.run('UPDATE notes SET content = ?, updated_at = ? WHERE id = ?', [rewritten, now, src.id]);
+            this.syncNoteMetadataOn(this.instance, src.id, rewritten, src.folder_id);
+          }
+        });
+        Storage.scheduleSave();
+        return true;
       },
 
       deleteNote(id) {
@@ -1231,6 +1472,16 @@
       syncNoteMetadataOn(db, noteId, content, folderId) {
         const meta = Markdown.extractMetadata(content);
         const now = Utils.nowIso();
+
+        // Tâches Markdown existantes, pour conserver identifiant, date de création,
+        // date d'achèvement et statut « riche » (en cours, en attente…) d'une
+        // tâche dont le titre n'a pas changé — au lieu de tout recréer à chaque frappe.
+        const previous = new Map();
+        this.allOn(db, "SELECT id, title, status, completed_at, created_at FROM tasks WHERE note_id = ? AND source = 'markdown' ORDER BY position", [noteId])
+          .forEach(t => {
+            if (!previous.has(t.title)) previous.set(t.title, []);
+            previous.get(t.title).push(t);
+          });
 
         this.runOn(db, 'DELETE FROM links WHERE source_id = ?', [noteId]);
         meta.links.forEach(slug => {
@@ -1244,11 +1495,18 @@
 
         this.runOn(db, "DELETE FROM tasks WHERE note_id = ? AND source = 'markdown'", [noteId]);
         meta.tasks.forEach((t, idx) => {
-          const tid = Utils.uuid();
+          const prev = (previous.get(t.title) || []).shift();
+          const tid = prev ? prev.id : Utils.uuid();
+          let status = t.status;
+          let completedAt = t.status === 'done' ? now : null;
+          if (prev) {
+            if (t.status === 'done' && prev.status === 'done') completedAt = prev.completed_at || now;
+            if (t.status === 'todo' && !['todo', 'done'].includes(prev.status)) status = prev.status;
+          }
           this.runOn(db, `
             INSERT INTO tasks (id, note_id, folder_id, title, status, priority, scheduled_date, due_date, position, source, completed_at, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'markdown', ?, ?, ?)
-          `, [tid, noteId, folderId, t.title, t.status, t.priority, t.scheduled_date, t.due_date, idx, t.status === 'done' ? now : null, now, now]);
+          `, [tid, noteId, folderId, t.title, status, t.priority, t.scheduled_date, t.due_date, idx, completedAt, prev ? prev.created_at : now, now]);
           t.tags.forEach(tag => {
             this.runOn(db, 'INSERT OR IGNORE INTO task_tags (task_id, tag) VALUES (?, ?)', [tid, tag]);
           });
@@ -1271,6 +1529,13 @@
       },
 
       deleteTask(id) {
+        const task = this.get('SELECT * FROM tasks WHERE id = ?', [id]);
+        if (!task) return;
+        // Tâche issue du Markdown : supprimer sa ligne, sinon elle réapparaissait
+        // à la prochaine modification de la note.
+        if (task.source === 'markdown' && task.note_id && this.rewriteMarkdownTask(task, () => null, true)) {
+          return;
+        }
         const subs = this.all('SELECT id FROM tasks WHERE parent_task_id = ?', [id]);
         subs.forEach(s => this.recordTombstone('task', s.id));
         this.recordTombstone('task', id);
@@ -1278,52 +1543,110 @@
         Storage.scheduleSave();
       },
 
+      /**
+       * Localise la ligne Markdown d'une tâche (par sa position, puis par son
+       * titre en secours) et la remplace par transform(ligne, match) ; null la
+       * supprime. Retourne false si la ligne est introuvable.
+       */
+      rewriteMarkdownTask(task, transform, saveRevision = false) {
+        const note = this.get('SELECT id, content FROM notes WHERE id = ?', [task.note_id]);
+        if (!note) return false;
+        const lines = note.content.split('\n');
+        const matches = (i) => {
+          const m = i >= 0 ? lines[i].match(Markdown.TASK_LINE_RE) : null;
+          return m && Markdown.parseTaskText(m[4]).title === task.title ? m : null;
+        };
+        let idx = Markdown.findTaskLineIndex(note.content, task.position);
+        if (!matches(idx)) {
+          idx = -1;
+          for (let n = 0, i; (i = Markdown.findTaskLineIndex(note.content, n)) !== -1; n++) {
+            if (matches(i)) { idx = i; break; }
+          }
+        }
+        if (idx < 0) return false;
+        const next = transform(lines[idx], matches(idx));
+        if (next === null) lines.splice(idx, 1);
+        else lines[idx] = next;
+        this.updateNote(note.id, { content: lines.join('\n') }, saveRevision);
+        return true;
+      },
+
       toggleTaskDone(taskId) {
         const task = this.get('SELECT * FROM tasks WHERE id = ?', [taskId]);
         if (!task) return;
+        this.setTaskStatus(task.id, task.status === 'done' ? 'todo' : 'done');
+      },
+
+      setTaskStatus(taskId, nextStatus) {
+        const task = this.get('SELECT * FROM tasks WHERE id = ?', [taskId]);
+        if (!task || task.status === nextStatus) return;
+        this.updateTask(task.id, { status: nextStatus });
+      },
+
+      /**
+       * Met à jour une tâche (champs partiels). Gère completed_at, la création
+       * de l'occurrence suivante d'une tâche récurrente quel que soit le chemin
+       * (case à cocher, tableau, modale) et, pour une tâche Markdown, réécrit la
+       * ligne de la note (sinon la modification était perdue à la frappe suivante).
+       */
+      updateTask(taskId, data) {
+        const task = this.get('SELECT * FROM tasks WHERE id = ?', [taskId]);
+        if (!task) return;
         const now = Utils.nowIso();
-        const nextStatus = task.status === 'done' ? 'todo' : 'done';
+        const currentTags = this.all('SELECT tag FROM task_tags WHERE task_id = ?', [task.id]).map(r => r.tag);
+        const next = { ...task, ...data, tags: data.tags !== undefined ? data.tags : currentTags };
+        next.title = String(next.title || '').trim() || task.title;
+        const wasDone = task.status === 'done';
+        const willBeDone = next.status === 'done';
 
         if (task.source === 'markdown' && task.note_id) {
-          const note = this.get('SELECT * FROM notes WHERE id = ?', [task.note_id]);
-          if (note) {
-            const lines = note.content.split('\n');
-            let updated = false;
-            for (let i = 0; i < lines.length; i++) {
-              const m = lines[i].match(/^(\s*[-*]\s+\[)([ xX])(\]\s+)(.+)$/);
-              if (m) {
-                const parsed = Markdown.parseTaskText(m[4]);
-                if (parsed.title === task.title) {
-                  lines[i] = `${m[1]}${nextStatus === 'done' ? 'x' : ' '}${m[3]}${m[4]}`;
-                  updated = true;
-                  break;
-                }
-              }
+          const ok = this.rewriteMarkdownTask(task, (line, m) =>
+            `${m[1]}${willBeDone ? 'x' : ' '}${m[3]}${Markdown.buildTaskText(next)}`);
+          if (ok) {
+            if (!['todo', 'done'].includes(next.status)) {
+              this.run("UPDATE tasks SET status = ?, updated_at = ? WHERE note_id = ? AND source = 'markdown' AND position = ?",
+                [next.status, now, task.note_id, task.position]);
+              Storage.scheduleSave();
             }
-            if (updated) {
-              this.updateNote(note.id, { content: lines.join('\n') }, false);
-              return;
-            }
+            return;
           }
         }
 
-        this.run(
-          'UPDATE tasks SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?',
-          [nextStatus, nextStatus === 'done' ? now : null, now, taskId]
-        );
-
-        if (nextStatus === 'done' && task.recurrence && !task.parent_task_id) {
-          const nextDue = task.due_date ? Utils.addRecurrence(task.due_date, task.recurrence) : null;
-          const nextSched = task.scheduled_date ? Utils.addRecurrence(task.scheduled_date, task.recurrence) : null;
-          const newId = Utils.uuid();
-          this.run(`
-            INSERT INTO tasks (id, note_id, folder_id, title, details, status, priority, scheduled_date, due_date, recurrence, source, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, 'manual', ?, ?)
-          `, [newId, task.note_id, task.folder_id, task.title, task.details, task.priority, nextSched, nextDue, task.recurrence, now, now]);
-          Utils.toast(`Occurrence suivante créée (${nextDue || nextSched})`, 'success');
+        this.run(`
+          UPDATE tasks SET title = ?, details = ?, status = ?, priority = ?, scheduled_date = ?, due_date = ?,
+            folder_id = ?, note_id = ?, recurrence = ?, completed_at = ?, updated_at = ?
+          WHERE id = ?
+        `, [next.title, next.details || '', next.status, next.priority, next.scheduled_date || null, next.due_date || null,
+            next.folder_id || null, next.note_id || null, next.recurrence || null,
+            willBeDone ? (wasDone ? (task.completed_at || now) : now) : null, now, task.id]);
+        if (data.tags !== undefined) {
+          this.run('DELETE FROM task_tags WHERE task_id = ?', [task.id]);
+          next.tags.forEach(tg => this.run('INSERT OR IGNORE INTO task_tags (task_id, tag) VALUES (?, ?)', [task.id, tg]));
         }
-
+        if (willBeDone && !wasDone && next.recurrence && !task.parent_task_id) {
+          this.spawnNextOccurrence(next, now);
+        }
         Storage.scheduleSave();
+      },
+
+      spawnNextOccurrence(task, now = Utils.nowIso()) {
+        let nextDue = task.due_date ? Utils.addRecurrence(task.due_date, task.recurrence) : null;
+        const nextSched = task.scheduled_date ? Utils.addRecurrence(task.scheduled_date, task.recurrence) : null;
+        if (!nextDue && !nextSched) nextDue = Utils.addRecurrence(null, task.recurrence);
+        // Décocher puis recocher ne doit pas empiler des occurrences identiques.
+        const dup = this.get(`
+          SELECT id FROM tasks WHERE title = ? AND recurrence = ? AND parent_task_id IS NULL
+            AND status NOT IN ('done', 'cancelled') AND id != ?
+            AND COALESCE(due_date, '') = COALESCE(?, '') AND COALESCE(scheduled_date, '') = COALESCE(?, '')
+        `, [task.title, task.recurrence, task.id, nextDue, nextSched]);
+        if (dup) return;
+        const newId = Utils.uuid();
+        this.run(`
+          INSERT INTO tasks (id, note_id, folder_id, title, details, status, priority, scheduled_date, due_date, recurrence, source, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, 'manual', ?, ?)
+        `, [newId, task.note_id, task.folder_id, task.title, task.details || '', task.priority, nextSched, nextDue, task.recurrence, now, now]);
+        (task.tags || []).forEach(tg => this.run('INSERT OR IGNORE INTO task_tags (task_id, tag) VALUES (?, ?)', [newId, tg]));
+        Utils.toast(`Occurrence suivante créée (${Utils.formatDateShort(nextDue || nextSched)})`, 'success');
       },
 
       searchNotes(query) {
@@ -1333,26 +1656,49 @@
           try {
             const safeQ = q.replace(/["'*]/g, ' ').trim().split(/\s+/).filter(Boolean).map(w => `"${w}"*`).join(' ');
             if (safeQ) {
+              // Le contenu des notes est du texte brut : l'extrait est échappé
+              // et seuls les marqueurs de surlignage deviennent du HTML.
               return this.all(`
                 SELECT n.id, n.title, n.slug, n.updated_at, n.folder_id,
-                       snippet(notes_fts, 1, '<mark class="bg-amber-200/70 dark:bg-amber-500/30 text-inherit rounded px-0.5">', '</mark>', '…', 14) AS excerpt
+                       snippet(notes_fts, 1, char(1), char(2), '…', 14) AS excerpt
                 FROM notes_fts
                 JOIN notes n ON n.rowid = notes_fts.rowid
                 WHERE notes_fts MATCH ? AND n.archived = 0
                 ORDER BY bm25(notes_fts)
                 LIMIT 25
-              `, [safeQ]);
+              `, [safeQ]).map(r => ({
+                ...r,
+                excerptHtml: Utils.esc(r.excerpt || '')
+                  .replace(/\u0001/g, '<mark class="bg-amber-200/70 dark:bg-amber-500/30 text-inherit rounded px-0.5">')
+                  .replace(/\u0002/g, '</mark>')
+              }));
             }
           } catch { /* fallback LIKE */ }
         }
-        const like = `%${q}%`;
-        return this.all(`
-          SELECT id, title, slug, updated_at, folder_id, substr(content, 1, 140) AS excerpt
+        // Repli LIKE (sql.js n'embarque pas FTS5) : % et _ saisis sont littéraux,
+        // et l'extrait est centré sur la première occurrence puis échappé.
+        const like = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
+        const rows = this.all(`
+          SELECT id, title, slug, updated_at, folder_id, content
           FROM notes
-          WHERE archived = 0 AND (title LIKE ? OR content LIKE ?)
+          WHERE archived = 0 AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')
           ORDER BY updated_at DESC
           LIMIT 25
         `, [like, like]);
+        const needle = q.toLowerCase();
+        return rows.map(({ content, ...r }) => {
+          const text = String(content || '');
+          const pos = text.toLowerCase().indexOf(needle);
+          const from = pos > 60 ? pos - 60 : 0;
+          const slice = text.slice(from, from + 160);
+          const at = pos >= 0 ? pos - from : -1;
+          const excerptHtml = (from > 0 ? '…' : '') + (at >= 0
+            ? Utils.esc(slice.slice(0, at)) +
+              `<mark class="bg-amber-200/70 dark:bg-amber-500/30 text-inherit rounded px-0.5">${Utils.esc(slice.slice(at, at + q.length))}</mark>` +
+              Utils.esc(slice.slice(at + q.length))
+            : Utils.esc(slice));
+          return { ...r, excerptHtml };
+        });
       },
 
       /**
@@ -1434,38 +1780,27 @@
             }
           }
 
-          // Réparer les chaînes de parents orphelins et recalculer la profondeur (1..4)
-          const computeDepth = (f, seen = new Set()) => {
-            if (!f.parent_id || !folderMap.has(f.parent_id) || seen.has(f.id)) {
-              f.parent_id = null;
-              return 1;
-            }
-            seen.add(f.id);
-            const d = computeDepth(folderMap.get(f.parent_id), seen) + 1;
-            if (d > 4) {
-              f.parent_id = null;
-              return 1;
-            }
-            return d;
-          };
+          // Réparer les chaînes de parents orphelins et recalculer la profondeur (1..4).
+          // Les profondeurs sont mémorisées : l'ancienne version, en cas de cycle,
+          // remettait parent_id à NULL au fond de la récursion tout en renvoyant
+          // une profondeur > 1, ce que le trigger refusait (échec de la fusion).
           const survivingFolders = [...folderMap.values()].map(f => ({ ...f }));
           const tempById = new Map(survivingFolders.map(f => [f.id, f]));
-          survivingFolders.forEach(f => {
-            const getD = (node, seen = new Set()) => {
-              if (!node.parent_id || !tempById.has(node.parent_id) || seen.has(node.id)) {
-                node.parent_id = null;
-                return 1;
-              }
-              seen.add(node.id);
-              const pd = getD(tempById.get(node.parent_id), seen);
-              if (pd >= 4) {
-                node.parent_id = null;
-                return 1;
-              }
-              return pd + 1;
-            };
-            f.depth = getD(f);
-          });
+          const depthOf = new Map();
+          const getD = (node, visiting = new Set()) => {
+            if (depthOf.has(node.id)) return depthOf.get(node.id);
+            let d = 1;
+            if (node.parent_id && tempById.has(node.parent_id) && !visiting.has(node.parent_id) && node.parent_id !== node.id) {
+              visiting.add(node.id);
+              const pd = getD(tempById.get(node.parent_id), visiting);
+              visiting.delete(node.id);
+              if (pd < 4) d = pd + 1;
+            }
+            if (d === 1) node.parent_id = null;
+            depthOf.set(node.id, d);
+            return d;
+          };
+          survivingFolders.forEach(f => { f.depth = getD(f); });
           survivingFolders.sort((a, b) => a.depth - b.depth || (a.created_at || '').localeCompare(b.created_at || ''));
 
           const usedFolderNames = new Set();
@@ -1491,6 +1826,12 @@
           const allNoteIds = new Set([...locNotes.keys(), ...remNotes.keys()]);
           const notesToInsert = [];
           let conflictCopiesCount = 0;
+          // Contenus déjà présents dans une copie de conflit existante : une fusion
+          // relancée (envoi précédent échoué) ne recrée pas la même copie.
+          const existingConflictCopies = new Set();
+          [...locNotes.values(), ...remNotes.values()].forEach(n => {
+            if (/ \[Conflit .+\]$/.test(n.title || '')) existingConflictCopies.add(`${n.title.replace(/ \[Conflit .+\]$/, '')}\u0000${n.content}`);
+          });
 
           allNoteIds.forEach(id => {
             const ln = locNotes.get(id);
@@ -1511,6 +1852,7 @@
                 const loserOrigin = winner === ln ? 'Distant' : deviceName;
                 const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
                 notesToInsert.push(winner);
+                if (existingConflictCopies.has(`${loser.title}\u0000${loser.content}`)) return;
                 notesToInsert.push({
                   ...loser,
                   id: Utils.uuid(),
@@ -1823,12 +2165,27 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         }
         this.updateUI();
 
-        // Vérification discrète au retour sur l'onglet
+        // Vérification discrète au retour sur l'onglet (sauf conflit en attente :
+        // la modale de résolution se rouvrirait à chaque changement d'onglet).
         document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'visible' && this.isConfigured() && this.config.syncOnFocus) {
+          if (document.visibilityState === 'visible' && this.isConfigured() && this.config.syncOnFocus
+              && !this.syncing && this.status !== 'conflict') {
             this.sync({ mode: 'auto', silent: true });
           }
         });
+      },
+
+      /**
+       * Oublie l'état de la dernière synchro : la prochaine synchro compare les
+       * empreintes et demande quoi faire au lieu de pousser silencieusement la
+       * base locale par-dessus le fichier distant (base vidée, démo réinitialisée,
+       * import, changement de serveur ou de fichier).
+       */
+      resetSyncBaseline() {
+        this.pendingConflict = null;
+        this.saveMeta({ lastSyncedEtag: null, lastSyncedLastModified: null, lastSyncedHash: null, lastSyncedAt: null });
+        if (this.isConfigured() && this.status !== 'syncing') this.status = 'dirty';
+        this.updateUI();
       },
 
       defaultConfig() {
@@ -1864,6 +2221,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
       },
 
       saveConfig(next) {
+        const previousUrl = this.config && this.isConfigured(this.config) ? this.getFileUrl(this.config) : null;
         const clean = {
           ...this.defaultConfig(),
           ...next,
@@ -1890,7 +2248,10 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         }
 
         if (this.isConfigured()) {
-          if (this.status === 'unconfigured') this.status = 'dirty';
+          // Nouvelle cible : l'ETag et l'empreinte mémorisés concernent l'ancien
+          // fichier et feraient prendre des décisions de synchro erronées.
+          if (this.getFileUrl(clean) !== previousUrl) this.resetSyncBaseline();
+          if (this.status === 'unconfigured' || this.status === 'error') this.status = 'dirty';
           this.startPolling();
         } else {
           this.status = 'unconfigured';
@@ -1904,13 +2265,16 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           const raw = localStorage.getItem(this.META_KEY);
           if (raw) return JSON.parse(raw);
         } catch {}
-        return {
+        const fresh = {
           deviceId: Utils.uuid(),
           lastSyncedEtag: null,
           lastSyncedLastModified: null,
           lastSyncedHash: null,
           lastSyncedAt: null
         };
+        // Persisté immédiatement : sinon l'identifiant de l'appareil changeait à chaque chargement.
+        try { localStorage.setItem(this.META_KEY, JSON.stringify(fresh)); } catch {}
+        return fresh;
       },
 
       saveMeta(patch = {}) {
@@ -2076,7 +2440,9 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
       async uploadRemote(cfg, uint8, ifMatchEtag = null) {
         const url = this.getFileUrl(cfg);
         const extra = { 'Content-Type': 'application/octet-stream' };
-        if (cfg.useIfMatch && ifMatchEtag) {
+        // If-Match exige une comparaison forte : un ETag faible (W/"…") échoue
+        // toujours en 412 et provoquait un faux conflit à chaque envoi.
+        if (cfg.useIfMatch && ifMatchEtag && !/^W\//i.test(ifMatchEtag)) {
           extra['If-Match'] = ifMatchEtag;
         }
         const res = await fetch(url, {
@@ -2113,7 +2479,9 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
 
       classifyFetchError(err) {
         const msg = String(err?.message || err || '');
-        if (err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(msg)) {
+        // Seules les erreurs réseau de fetch() sont attribuées au CORS : un
+        // TypeError quelconque (bogue) était auparavant masqué par ce message.
+        if (/failed to fetch|networkerror|load failed|network request failed/i.test(msg)) {
           return 'Connexion bloquée (CORS ou serveur inaccessible). Vérifiez l’URL HTTPS et les en-têtes CORS du serveur WebDAV.';
         }
         return msg;
@@ -2141,7 +2509,6 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         } catch (err) {
           return {
             ok: false,
-            isCorsLikely: err instanceof TypeError,
             message: this.classifyFetchError(err)
           };
         }
@@ -2190,10 +2557,9 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           App.openWebDavModal();
           return;
         }
-        if (this.status === 'conflict' && this.pendingConflict) {
-          App.openConflictModal(this.pendingConflict);
-          return;
-        }
+        // En cas de conflit en attente, la synchro manuelle recharge les deux
+        // versions : l'ancienne modale reposait sur des octets figés au moment
+        // de la détection (modifications ultérieures ignorées).
         this.sync({ mode: 'manual', silent: false });
       },
 
@@ -2211,21 +2577,27 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         }
         if (this.syncing) return;
 
-        // Flush toute sauvegarde locale en attente avant de lire DB.instance
-        if (Storage.saveTimer) {
-          clearTimeout(Storage.saveTimer);
-          Storage.saveTimer = null;
-        }
-
         this.syncing = true;
         this.lastError = null;
         this.status = 'syncing';
         this.updateUI();
+        clearTimeout(this.autoPushTimer);
+        let startCounter = Storage.changeCounter;
+        let rescheduleAfter = false;
 
         try {
-          const localBytes = DB.instance.export();
+          // Enregistre d'abord la saisie en cours et la sauvegarde locale différée.
+          // Auparavant celle-ci était annulée sans être écrite : si la synchro
+          // échouait, les dernières modifications n'atteignaient jamais IndexedDB.
+          App.flushEditor();
+          await Storage.flushSave({ skipAutoPush: true });
+          startCounter = Storage.changeCounter;
+
+          const localBytes = DB.exportBytes();
           const localHash = await this.sha256Hex(localBytes);
           const localChanged = !this.meta.lastSyncedHash || localHash !== this.meta.lastSyncedHash;
+          // Base de démo jamais modifiée : on ne la pousse jamais par-dessus un fichier distant existant.
+          const pristine = Storage.isPristine();
 
           // Mode forçage manuel (Pull ou Push explicite depuis les paramètres)
           if (mode === 'force_pull') {
@@ -2236,7 +2608,8 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
             if (!this.isValidSqlite(dl.bytes)) {
               throw new Error('Le fichier distant n’est pas une base SQLite 3 valide.');
             }
-            await this.applyRemoteBytes(localBytes, dl.bytes, dl.etag, dl.lastModified, 'Forcer Pull WebDAV');
+            App.flushEditor();
+            await this.applyRemoteBytes(DB.exportBytes(), dl.bytes, dl.etag, dl.lastModified, 'Forcer Pull WebDAV');
             this.addLog('ok', `Pull forcé réussi (${Utils.formatBytes(dl.bytes.byteLength)})`);
             Utils.toast('Base distante chargée avec succès', 'success');
             return;
@@ -2269,6 +2642,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
               lastSyncedHash: localHash,
               lastSyncedAt: Utils.nowIso()
             });
+            this.pendingConflict = null;
             this.status = 'synced';
             this.addLog('ok', `Base initialisée sur WebDAV (${Utils.formatBytes(localBytes.byteLength)})`);
             if (!silent) Utils.toast('Base publiée sur WebDAV', 'success');
@@ -2298,6 +2672,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
                   lastSyncedHash: localHash,
                   lastSyncedAt: Utils.nowIso()
                 });
+                this.pendingConflict = null;
                 this.status = 'synced';
                 this.addLog('info', 'Déjà à jour (empreintes SHA-256 identiques)');
                 if (!silent) Utils.toast('Déjà synchronisé', 'info');
@@ -2310,18 +2685,23 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           // Cas B1 : Aucun changement local ni distant
           if (!localChanged && !remoteChanged) {
             this.saveMeta({ lastSyncedAt: Utils.nowIso() });
+            this.pendingConflict = null;
             this.status = 'synced';
             if (!silent) Utils.toast('Déjà à jour', 'info');
             return;
           }
 
           // Cas B2 : Seul le local a changé -> Push protégé par If-Match
-          if (localChanged && !remoteChanged) {
+          if (localChanged && !remoteChanged && !pristine) {
             const up = await this.uploadRemote(this.config, localBytes, this.meta.lastSyncedEtag);
             if (up.preconditionFailed) {
               // Un autre poste a poussé entre HEAD et PUT -> passer en flux de conflit
               const dl = await this.downloadRemote(this.config);
-              await this.handleConflict(localBytes, dl.bytes, dl.etag, dl.lastModified);
+              if (!dl.bytes || !this.isValidSqlite(dl.bytes)) {
+                throw new Error('Le fichier distant WebDAV a changé et n’est pas une base SQLite 3 valide.');
+              }
+              App.flushEditor();
+              await this.handleConflict(DB.exportBytes(), dl.bytes, dl.etag, dl.lastModified, { silent });
               return;
             }
             this.saveMeta({
@@ -2330,6 +2710,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
               lastSyncedHash: localHash,
               lastSyncedAt: Utils.nowIso()
             });
+            this.pendingConflict = null;
             this.status = 'synced';
             this.addLog('ok', `Modifications envoyées (${Utils.formatBytes(localBytes.byteLength)})`);
             if (!silent) Utils.toast('Synchronisation envoyée vers WebDAV', 'success');
@@ -2347,7 +2728,9 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
               lastSyncedHash: localHash,
               lastSyncedAt: Utils.nowIso()
             });
+            this.pendingConflict = null;
             this.status = 'synced';
+            this.addLog('ok', `Fichier distant vide remplacé par la base locale (${Utils.formatBytes(localBytes.byteLength)})`);
             return;
           }
           if (!this.isValidSqlite(dl.bytes)) {
@@ -2363,21 +2746,26 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
               lastSyncedHash: localHash,
               lastSyncedAt: Utils.nowIso()
             });
+            this.pendingConflict = null;
             this.status = 'synced';
             if (!silent) Utils.toast('Déjà à jour', 'info');
             return;
           }
 
-          // Cas B3 : Seul le distant a changé -> Pull transparent
-          if (!localChanged && remoteChanged) {
-            await this.applyRemoteBytes(localBytes, dl.bytes, dl.etag || head.etag, dl.lastModified || head.lastModified, 'Pull automatique WebDAV');
-            this.addLog('ok', `Mise à jour distante récupérée (${Utils.formatBytes(dl.bytes.byteLength)})`);
-            Utils.toast('Modifications d’une autre machine récupérées', 'success');
-            return;
+          // Cas B3 : Seul le distant a changé (ou base locale vierge) -> Pull transparent,
+          // sauf si l'utilisateur a modifié la base pendant le transfert.
+          if (!localChanged || pristine) {
+            const applied = await this.applyRemoteBytes(localBytes, dl.bytes, dl.etag || head.etag, dl.lastModified || head.lastModified, 'Pull automatique WebDAV', startCounter);
+            if (applied) {
+              this.addLog('ok', `Mise à jour distante récupérée (${Utils.formatBytes(dl.bytes.byteLength)})`);
+              Utils.toast('Modifications d’une autre machine récupérées', 'success');
+              return;
+            }
           }
 
           // Cas B4 : Local ET Distant ont changé -> Conflit !
-          await this.handleConflict(localBytes, dl.bytes, dl.etag || head.etag, dl.lastModified || head.lastModified);
+          App.flushEditor();
+          await this.handleConflict(DB.exportBytes(), dl.bytes, dl.etag || head.etag, dl.lastModified || head.lastModified, { silent });
         } catch (err) {
           const msg = this.classifyFetchError(err);
           this.lastError = msg;
@@ -2386,14 +2774,31 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           if (!silent) Utils.toast(msg, 'error');
         } finally {
           this.syncing = false;
+          // Modifications faites pendant le transfert : elles ne sont pas dans
+          // ce qui vient d'être envoyé, on reprogramme un envoi.
+          if (Storage.changeCounter !== startCounter && this.status === 'synced') {
+            this.status = 'dirty';
+            rescheduleAfter = true;
+          }
           this.updateUI();
+          if (rescheduleAfter) this.scheduleAutoPush();
         }
       },
 
-      async applyRemoteBytes(prevLocalBytes, remoteBytes, etag, lastModified, reason) {
-        await Storage.savePreSyncSnapshot(prevLocalBytes, reason);
+      /**
+       * Remplace la base locale par la version distante. Si guardCounter est
+       * fourni et qu'une modification locale est survenue depuis, rien n'est
+       * appliqué et la fonction retourne false (l'appelant bascule en conflit).
+       */
+      async applyRemoteBytes(prevLocalBytes, remoteBytes, etag, lastModified, reason, guardCounter = null) {
         const remHash = await this.sha256Hex(remoteBytes);
-        DB.loadFromUint8(remoteBytes, { skipAutoPush: true });
+        await Storage.savePreSyncSnapshot(prevLocalBytes, reason);
+        App.flushEditor();
+        if (guardCounter !== null && Storage.changeCounter !== guardCounter) {
+          return false;
+        }
+        const saving = DB.loadFromUint8(remoteBytes, { skipAutoPush: true });
+        Storage.setPristine(false);
         this.saveMeta({
           lastSyncedEtag: etag || null,
           lastSyncedLastModified: lastModified || null,
@@ -2408,9 +2813,11 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           if (App.state.view === 'note') App.state.view = 'dashboard';
         }
         App.renderAll();
+        await saving;
+        return true;
       },
 
-      async handleConflict(localBytes, remoteBytes, remoteEtag, remoteLastModified) {
+      async handleConflict(localBytes, remoteBytes, remoteEtag, remoteLastModified, { silent = false } = {}) {
         const conflict = {
           localBytes,
           remoteBytes,
@@ -2428,6 +2835,12 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         this.status = 'conflict';
         this.addLog('warn', 'Conflit détecté entre la base locale et WebDAV — résolution requise.');
         this.updateUI();
+        // Synchro automatique pendant que l'utilisateur remplit une autre fenêtre
+        // (tâche, dossier…) : ne pas écraser sa saisie, simple notification.
+        if (silent && App.state.modalKind && App.state.modalKind !== 'conflict') {
+          Utils.toast('Conflit de synchronisation WebDAV : cliquez sur l’indicateur de synchro pour le résoudre.', 'warn');
+          return;
+        }
         App.openConflictModal(conflict);
       },
 
@@ -2437,19 +2850,33 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         this.syncing = true;
         this.status = 'syncing';
         this.updateUI();
+        let retry = false;
 
         try {
+          // Version locale relue maintenant : les modifications faites après
+          // l'apparition du conflit (modale « Décider plus tard ») étaient perdues.
+          App.flushEditor();
+          await Storage.flushSave({ skipAutoPush: true });
+
           if (choice === 'merge') {
-            await Storage.savePreSyncSnapshot(conflict.localBytes, 'Avant fusion intelligente WebDAV');
+            const freshLocal = DB.exportBytes();
             const res = DB.smartMergeBytes(
-              conflict.localBytes,
+              freshLocal,
               conflict.remoteBytes,
               this.meta.lastSyncedAt,
               this.config.deviceName || 'Local'
             );
+            const saving = DB.loadFromUint8(res.bytes, { skipAutoPush: true });
+            Storage.setPristine(false);
+            await Storage.savePreSyncSnapshot(freshLocal, 'Avant fusion intelligente WebDAV');
+            await saving;
+            App.closeModal('conflict');
+            App.renderAll();
             const mergedHash = await this.sha256Hex(res.bytes);
-            DB.loadFromUint8(res.bytes, { skipAutoPush: true });
-            const up = await this.uploadRemote(this.config, res.bytes, null);
+            // If-Match sur l'ETag fusionné : si un autre poste a poussé entre-temps,
+            // on refusionne au lieu d'écraser son envoi.
+            const up = await this.uploadRemote(this.config, res.bytes, conflict.remoteEtag);
+            if (up.preconditionFailed) { retry = true; return; }
             this.saveMeta({
               lastSyncedEtag: up.etag || null,
               lastSyncedLastModified: up.lastModified || null,
@@ -2462,23 +2889,23 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
               ? ` (${res.stats.conflictCopies} copie(s) de conflit créée(s))`
               : '';
             this.addLog('ok', `Fusion intelligente réussie : ${res.stats.notes} notes, ${res.stats.manualTasks} tâches${copyMsg}`);
-            App.closeModal();
-            App.renderAll();
             Utils.toast(`Bases fusionnées et synchronisées${copyMsg}`, 'success');
           } else if (choice === 'remote') {
             await this.applyRemoteBytes(
-              conflict.localBytes,
+              DB.exportBytes(),
               conflict.remoteBytes,
               conflict.remoteEtag,
               conflict.remoteLastModified,
               'Conflit résolu par version distante'
             );
             this.addLog('ok', 'Conflit résolu : version distante conservée');
-            App.closeModal();
+            App.closeModal('conflict');
             Utils.toast('Version distante appliquée (instantané local conservé)', 'success');
           } else if (choice === 'local') {
-            const localHash = await this.sha256Hex(conflict.localBytes);
-            const up = await this.uploadRemote(this.config, conflict.localBytes, null);
+            const freshLocal = DB.exportBytes();
+            const localHash = await this.sha256Hex(freshLocal);
+            const up = await this.uploadRemote(this.config, freshLocal, conflict.remoteEtag);
+            if (up.preconditionFailed) { retry = true; return; }
             this.saveMeta({
               lastSyncedEtag: up.etag || null,
               lastSyncedLastModified: up.lastModified || null,
@@ -2488,7 +2915,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
             this.pendingConflict = null;
             this.status = 'synced';
             this.addLog('ok', 'Conflit résolu : version locale envoyée sur WebDAV');
-            App.closeModal();
+            App.closeModal('conflict');
             Utils.toast('Version locale publiée sur WebDAV', 'success');
           }
         } catch (err) {
@@ -2499,6 +2926,13 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           Utils.toast(msg, 'error');
         } finally {
           this.syncing = false;
+          if (retry) {
+            this.pendingConflict = null;
+            this.status = 'dirty';
+            this.addLog('warn', 'Le fichier distant a encore changé pendant la résolution — nouvelle synchronisation.');
+            Utils.toast('Le fichier distant a changé entre-temps : nouvelle synchronisation…', 'warn');
+            setTimeout(() => this.sync({ mode: 'manual', silent: false }), 0);
+          }
           this.updateUI();
         }
       },
@@ -2509,8 +2943,17 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           Utils.toast('Aucun instantané pré-synchro disponible', 'warn');
           return;
         }
-        DB.loadFromUint8(new Uint8Array(buf), { skipAutoPush: true });
-        this.markLocalDirty();
+        try {
+          await DB.loadFromUint8(new Uint8Array(buf), { skipAutoPush: true });
+        } catch (err) {
+          Utils.toast(`Instantané illisible : ${err.message}`, 'error');
+          return;
+        }
+        Storage.setPristine(false);
+        // La prochaine synchro demandera quoi faire au lieu d'écraser silencieusement
+        // le fichier distant avec l'instantané restauré.
+        this.resetSyncBaseline();
+        App.state.activeNoteId = null;
         App.closeModal();
         App.navigate('dashboard');
         Utils.toast('Instantané pré-synchro restauré en local', 'success');
@@ -2523,7 +2966,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           dirty: { dot: 'bg-amber-500', label: 'À synchroniser', sideTitle: 'Modifications locales', sideSub: 'En attente de synchro' },
           syncing: { dot: 'bg-blue-500 animate-pulse', label: 'Synchro…', sideTitle: 'Synchronisation…', sideSub: 'Transfert WebDAV en cours' },
           conflict: { dot: 'bg-rose-500 animate-pulse', label: 'Conflit !', sideTitle: 'Conflit détecté', sideSub: 'Cliquer pour résoudre' },
-          error: { dot: 'bg-rose-500', label: 'Erreur DAV', sideTitle: 'Erreur WebDAV', sideSub: this.lastError ? this.lastError.slice(0, 34) + '…' : 'Vérifier la configuration' }
+          error: { dot: 'bg-rose-500', label: 'Erreur DAV', sideTitle: 'Erreur WebDAV', sideSub: this.lastError ? (this.lastError.length > 34 ? this.lastError.slice(0, 34) + '…' : this.lastError) : 'Vérifier la configuration' }
         };
         const st = states[this.status] || states.unconfigured;
 
@@ -2565,13 +3008,24 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         scheduleFolderFilter: '',
         scheduleIncludeSubfolders: true,
         inspectorOpen: true,
-        cmdSelectedIndex: 0
+        cmdSelectedIndex: 0,
+        modalKind: null          // type de la modale ouverte (task, folder, webdav, conflict…)
+      },
+
+      // Enregistre immédiatement la saisie en attente de l'éditeur de note (debounce).
+      pendingEditorSave: null,
+
+      flushEditor() {
+        const fn = this.pendingEditorSave;
+        this.pendingEditorSave = null;
+        if (fn) fn();
       },
 
       async boot() {
+        let saved = null;
         try {
           this.syncThemeButton();
-          const saved = await Storage.loadBuffer();
+          saved = await Storage.loadBuffer();
           await DB.init(saved);
           DB.all('SELECT id FROM folders WHERE depth <= 2').forEach(f => this.state.expandedFolders.add(f.id));
           WebDAV.init();
@@ -2586,7 +3040,20 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
             setTimeout(() => WebDAV.sync({ mode: 'auto', silent: true }), 450);
           }
         } catch (err) {
+          document.querySelector('#boot-screen .animate-spin')?.remove();
           document.getElementById('boot-status').innerHTML = `<span class="text-rose-600 dark:text-rose-400">Erreur : ${Utils.esc(err.message)}</span>`;
+          // Base locale illisible : sans issue, l'application restait bloquée sur cet écran.
+          if (saved && DB.SQL) {
+            const btn = document.createElement('button');
+            btn.className = 'mt-4 px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 text-xs font-medium';
+            btn.textContent = 'Télécharger la base illisible puis repartir d’une base neuve';
+            btn.onclick = async () => {
+              Storage.downloadBlob(new Blob([saved], { type: 'application/x-sqlite3' }), 'carnet-illisible.sqlite');
+              await Storage.putItem(Storage.KEY, new Uint8Array(0));
+              location.reload();
+            };
+            document.getElementById('boot-screen').appendChild(btn);
+          }
         }
       },
 
@@ -2615,7 +3082,11 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
             if (!WebDAV.isValidSqlite(uint8)) {
               throw new Error('En-tête SQLite 3 invalide.');
             }
-            DB.loadFromUint8(uint8);
+            this.flushEditor();
+            this.pendingEditorSave = null;
+            await DB.loadFromUint8(uint8);
+            // Ne pas écraser silencieusement le fichier WebDAV partagé avec la base importée.
+            WebDAV.resetSyncBaseline();
             this.state.activeNoteId = null;
             this.navigate('dashboard');
             Utils.toast(`Base « ${file.name} » importée`, 'success');
@@ -2645,7 +3116,9 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           } else if (mod && e.key.toLowerCase() === 's') {
             e.preventDefault();
             if (DB.instance) {
-              Storage.saveBuffer(DB.instance.export());
+              this.flushEditor();
+              Storage.cancelScheduledSave();
+              Storage.saveBuffer(DB.exportBytes());
               Utils.toast('Base SQLite enregistrée', 'success');
             }
           } else if (e.key === 'Escape') {
@@ -2666,6 +3139,17 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           this.state.cmdSelectedIndex = 0;
           this.renderCommandResults();
         });
+        // Fermeture / mise en arrière-plan de l'onglet : écrire tout de suite ce qui
+        // attend encore un délai (frappe < 450 ms, sauvegarde < 400 ms), sinon perdu.
+        const flushAll = () => {
+          this.flushEditor();
+          Storage.flushSave();
+        };
+        window.addEventListener('pagehide', flushAll);
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'hidden') flushAll();
+        });
+
         cmdInput.addEventListener('keydown', (e) => {
           const items = document.querySelectorAll('#cmd-results [data-cmd-idx]');
           if (!items.length) return;
@@ -2721,18 +3205,29 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         const el = document.getElementById('inspector');
         const app = document.getElementById('app');
         this.state.inspectorOpen = !this.state.inspectorOpen;
-        if (this.state.inspectorOpen) {
-          el.classList.remove('hidden');
-          el.classList.add('flex');
-          app.classList.add('lg:grid-cols-[264px_1fr_296px]');
-        } else {
-          el.classList.add('hidden');
-          el.classList.remove('flex');
-          app.classList.remove('lg:grid-cols-[264px_1fr_296px]');
+        // L'inspecteur reste « hidden » sous lg ; seule la classe lg:flex est basculée
+        // (avant : « hidden » était écrasé par lg:flex et il ne se repliait jamais,
+        // puis « flex » le faisait apparaître sur mobile une fois rouvert).
+        el.classList.add('hidden');
+        el.classList.remove('flex');
+        el.classList.toggle('lg:flex', this.state.inspectorOpen);
+        app.classList.toggle('lg:grid-cols-[264px_1fr_296px]', this.state.inspectorOpen);
+      },
+
+      /** Quitter une note renommée : aligner son slug et ses liens entrants. */
+      commitPendingTitle() {
+        this.flushEditor();
+        const id = this.pendingTitleNoteId;
+        this.pendingTitleNoteId = null;
+        if (id && DB.syncNoteSlug(id)) {
+          Utils.toast('Note renommée : liens [[…]] entrants mis à jour', 'info');
         }
       },
 
+      pendingTitleNoteId: null,
+
       navigate(view, opts = {}) {
+        this.commitPendingTitle();
         this.state.view = view;
         if (opts.noteId !== undefined) this.state.activeNoteId = opts.noteId;
         if (opts.listFilter !== undefined) this.state.listFilter = opts.listFilter;
@@ -2741,6 +3236,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
       },
 
       openNote(noteId) {
+        this.commitPendingTitle();
         this.state.activeNoteId = noteId;
         this.state.view = 'note';
         this.toggleMobileSidebar(false);
@@ -2782,7 +3278,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         document.getElementById('main-nav').innerHTML = navItems.map(item => {
           const active = this.state.view === item.id;
           return `
-            <button onclick="App.navigate('${item.id}')" class="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition-colors ${active ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 font-medium shadow-[0_1px_2px_rgba(0,0,0,0.05)] border border-zinc-200/80 dark:border-zinc-700/80' : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/50 dark:hover:bg-zinc-800/70 hover:text-zinc-900 dark:hover:text-zinc-100 border border-transparent'}">
+            <button onclick="App.navigate('${Utils.escAttrJs(item.id)}')" class="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition-colors ${active ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 font-medium shadow-[0_1px_2px_rgba(0,0,0,0.05)] border border-zinc-200/80 dark:border-zinc-700/80' : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/50 dark:hover:bg-zinc-800/70 hover:text-zinc-900 dark:hover:text-zinc-100 border border-transparent'}">
               <span class="flex items-center gap-2.5 truncate">
                 <span class="${active ? 'text-zinc-900 dark:text-zinc-100' : 'text-zinc-400 dark:text-zinc-500'}">${item.icon}</span>
                 <span class="truncate">${item.label}</span>
@@ -2816,14 +3312,14 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
               <div>
                 <div class="group flex items-center justify-between py-1 px-1.5 rounded-md transition-colors text-[12.5px] ${active ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 font-medium shadow-[0_1px_2px_rgba(0,0,0,0.04)]' : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200/50 dark:hover:bg-zinc-800/70'}" style="padding-left:${pad + 6}px">
                   <div class="flex items-center gap-1 min-w-0 flex-1">
-                    <button onclick="App.toggleFolderExpand('${f.id}')" class="w-4 h-4 flex items-center justify-center text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 shrink-0">${children.length ? (expanded ? Icons.chevronDown : Icons.chevronRight) : '<span class="w-1 h-1 rounded-full bg-zinc-300 dark:bg-zinc-600"></span>'}</button>
-                    <button onclick="App.openFolderNotes('${f.id}', '${safeNameJs}')" class="truncate text-left flex-1">${Utils.esc(f.name)}</button>
+                    <button onclick="App.toggleFolderExpand('${Utils.escAttrJs(f.id)}')" class="w-4 h-4 flex items-center justify-center text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 shrink-0">${children.length ? (expanded ? Icons.chevronDown : Icons.chevronRight) : '<span class="w-1 h-1 rounded-full bg-zinc-300 dark:bg-zinc-600"></span>'}</button>
+                    <button onclick="App.openFolderNotes('${Utils.escAttrJs(f.id)}', '${safeNameJs}')" class="truncate text-left flex-1">${Utils.esc(f.name)}</button>
                     <span class="text-[9px] font-mono px-1 rounded text-zinc-400 dark:text-zinc-500 shrink-0">N${f.depth}</span>
                   </div>
                   <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity ml-1 shrink-0">
-                    <button onclick="App.promptCreateFolder('${f.id}')" ${canAddChild ? '' : 'disabled'} title="${canAddChild ? 'Nouveau sous-dossier (N' + (f.depth + 1) + ')' : 'Limite maximale de 4 niveaux atteinte'}" class="p-0.5 rounded ${canAddChild ? 'hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-500' : 'text-zinc-300 dark:text-zinc-700 cursor-not-allowed'}">${Icons.plus}</button>
-                    <button onclick="App.promptRenameFolder('${f.id}', '${safeNameJs}')" title="Renommer" class="p-0.5 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-500">${Icons.edit}</button>
-                    <button onclick="App.confirmDeleteFolder('${f.id}', '${safeNameJs}')" title="Supprimer" class="p-0.5 rounded hover:bg-rose-100 dark:hover:bg-rose-950 text-zinc-400 hover:text-rose-600">${Icons.trash}</button>
+                    <button onclick="App.promptCreateFolder('${Utils.escAttrJs(f.id)}')" ${canAddChild ? '' : 'disabled'} title="${canAddChild ? 'Nouveau sous-dossier (N' + (f.depth + 1) + ')' : 'Limite maximale de 4 niveaux atteinte'}" class="p-0.5 rounded ${canAddChild ? 'hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-500' : 'text-zinc-300 dark:text-zinc-700 cursor-not-allowed'}">${Icons.plus}</button>
+                    <button onclick="App.promptRenameFolder('${Utils.escAttrJs(f.id)}', '${safeNameJs}')" title="Renommer" class="p-0.5 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-500">${Icons.edit}</button>
+                    <button onclick="App.confirmDeleteFolder('${Utils.escAttrJs(f.id)}', '${safeNameJs}')" title="Supprimer" class="p-0.5 rounded hover:bg-rose-100 dark:hover:bg-rose-950 text-zinc-400 hover:text-rose-600">${Icons.trash}</button>
                   </div>
                   <span class="text-[10px] text-zinc-400 tabular-nums ml-1 group-hover:hidden">${f.note_count || ''}</span>
                 </div>
@@ -2907,11 +3403,29 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           }
         }
 
+        // Re-rendu de la note ouverte (synchro, case cochée…) : conserver le focus,
+        // la sélection et le défilement au lieu de renvoyer le curseur au début.
+        const active = document.activeElement;
+        const keep = this.state.view === 'note' && active && ['note-content-input', 'note-title-input'].includes(active.id) && ws.dataset.noteId === this.state.activeNoteId
+          ? { id: active.id, start: active.selectionStart, end: active.selectionEnd, scroll: active.scrollTop }
+          : null;
+        ws.dataset.noteId = this.state.view === 'note' ? (this.state.activeNoteId || '') : '';
+
         if (this.state.view === 'dashboard') this.renderDashboard(ws);
         else if (this.state.view === 'note') this.renderNoteView(ws);
         else if (this.state.view === 'tasks') this.renderTasksView(ws);
         else if (this.state.view === 'schedule') this.renderScheduleView(ws);
         else if (this.state.view === 'notes_list') this.renderNotesListView(ws);
+
+        if (keep) {
+          const el = document.getElementById(keep.id);
+          if (el) {
+            el.focus();
+            const len = el.value.length;
+            try { el.setSelectionRange(Math.min(keep.start, len), Math.min(keep.end, len)); } catch {}
+            el.scrollTop = keep.scroll;
+          }
+        }
       },
 
       /* ---- VUE 1 : TABLEAU DE BORD GLOBAL ---- */
@@ -2987,17 +3501,17 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
                 ${focus.length ? `<div class="divide-y divide-zinc-100 dark:divide-zinc-800/80">${focus.map(t => `
                   <div class="py-2.5 flex items-start justify-between gap-3 text-[13px]">
                     <div class="flex items-start gap-2.5 min-w-0">
-                      <input type="checkbox" onclick="App.toggleTask('${t.id}')" class="mt-1 rounded accent-zinc-900 dark:accent-zinc-100 cursor-pointer">
+                      <input type="checkbox" onclick="App.toggleTask('${Utils.escAttrJs(t.id)}')" class="mt-1 rounded accent-zinc-900 dark:accent-zinc-100 cursor-pointer">
                       <div class="min-w-0">
-                        <button onclick="App.openTaskModal('${t.id}')" class="text-left font-medium text-zinc-900 dark:text-zinc-100 hover:underline truncate block max-w-full">${Utils.esc(t.title)}</button>
+                        <button onclick="App.openTaskModal('${Utils.escAttrJs(t.id)}')" class="text-left font-medium text-zinc-900 dark:text-zinc-100 hover:underline truncate block max-w-full">${Utils.esc(t.title)}</button>
                         <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500 mt-1">
                           ${t.is_overdue ? `<span class="text-rose-600 dark:text-rose-400 font-medium">En retard · ${Utils.formatDateShort(t.due_date)}</span>` : `<span>${Utils.formatDateShort(t.due_date || t.scheduled_date)}</span>`}
                           ${Utils.priorityBadge(t.priority)}
-                          ${t.note_title ? `<button onclick="App.openNote('${t.note_id}')" class="text-blue-700 dark:text-blue-400 hover:underline truncate">${Utils.esc(t.note_title)}</button>` : ''}
+                          ${t.note_title ? `<button onclick="App.openNote('${Utils.escAttrJs(t.note_id)}')" class="text-blue-700 dark:text-blue-400 hover:underline truncate">${Utils.esc(t.note_title)}</button>` : ''}
                         </div>
                       </div>
                     </div>
-                    <button onclick="App.postponeTask('${t.id}', 1)" title="Reporter à demain (+1j)" class="px-2 py-0.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-700 text-[11px] font-mono text-zinc-600 dark:text-zinc-300 shrink-0 transition-colors">+1j</button>
+                    <button onclick="App.postponeTask('${Utils.escAttrJs(t.id)}', 1)" title="Reporter à demain (+1j)" class="px-2 py-0.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-700 text-[11px] font-mono text-zinc-600 dark:text-zinc-300 shrink-0 transition-colors">+1j</button>
                   </div>
                 `).join('')}</div>` : '<p class="text-xs text-zinc-400 py-2">Aucune tâche prioritaire pour aujourd\'hui.</p>'}
               </section>
@@ -3010,8 +3524,8 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
                 ${next7.length ? `<div class="divide-y divide-zinc-100 dark:divide-zinc-800/80">${next7.map(t => `
                   <div class="py-2.5 flex items-center justify-between gap-3 text-[13px]">
                     <div class="min-w-0">
-                      <button onclick="App.openTaskModal('${t.id}')" class="font-medium text-zinc-900 dark:text-zinc-100 hover:underline truncate block text-left">${Utils.esc(t.title)}</button>
-                      ${t.note_title ? `<button onclick="App.openNote('${t.note_id}')" class="text-[11px] text-blue-700 dark:text-blue-400 hover:underline mt-0.5 block">${Utils.esc(t.note_title)}</button>` : ''}
+                      <button onclick="App.openTaskModal('${Utils.escAttrJs(t.id)}')" class="font-medium text-zinc-900 dark:text-zinc-100 hover:underline truncate block text-left">${Utils.esc(t.title)}</button>
+                      ${t.note_title ? `<button onclick="App.openNote('${Utils.escAttrJs(t.note_id)}')" class="text-[11px] text-blue-700 dark:text-blue-400 hover:underline mt-0.5 block">${Utils.esc(t.note_title)}</button>` : ''}
                     </div>
                     <span class="px-2 py-0.5 rounded-md border border-zinc-200/80 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-[11px] font-mono text-zinc-600 dark:text-zinc-300 tabular-nums shrink-0">${Utils.formatDateShort(t.due_date)}</span>
                   </div>
@@ -3040,7 +3554,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
                       return `
                         <tr>
                           <td class="py-2.5 pr-3 font-medium">
-                            <button onclick="App.openFolderNotes('${p.folder_id}', '${Utils.escAttrJs(p.folder_name)}')" class="inline-flex items-center gap-2 text-zinc-900 dark:text-zinc-100 hover:underline">${Icons.folder}<span>${Utils.esc(p.folder_name)}</span></button>
+                            <button onclick="App.openFolderNotes('${Utils.escAttrJs(p.folder_id)}', '${Utils.escAttrJs(p.folder_name)}')" class="inline-flex items-center gap-2 text-zinc-900 dark:text-zinc-100 hover:underline">${Icons.folder}<span>${Utils.esc(p.folder_name)}</span></button>
                           </td>
                           <td class="py-2.5 px-3 text-right text-zinc-500">${p.note_count}</td>
                           <td class="py-2.5 px-3 text-right text-zinc-700 dark:text-zinc-300">${p.open_tasks}</td>
@@ -3067,7 +3581,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
                 <h2 class="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">Notes épinglées</h2>
                 <div class="space-y-0.5">
                   ${pinned.length ? pinned.map(n => `
-                    <button onclick="App.openNote('${n.id}')" class="w-full text-left px-2.5 py-2 rounded-lg hover:bg-zinc-100/80 dark:hover:bg-zinc-800/70 flex items-center justify-between gap-2 text-[13px] transition-colors">
+                    <button onclick="App.openNote('${Utils.escAttrJs(n.id)}')" class="w-full text-left px-2.5 py-2 rounded-lg hover:bg-zinc-100/80 dark:hover:bg-zinc-800/70 flex items-center justify-between gap-2 text-[13px] transition-colors">
                       <span class="flex items-center gap-2 font-medium text-zinc-800 dark:text-zinc-200 truncate"><span class="text-zinc-400">${Icons.pinFilled}</span><span class="truncate">${Utils.esc(n.title)}</span></span>
                       <span class="text-[11px] text-zinc-400 tabular-nums shrink-0">${Utils.formatDateShort(n.updated_at)}</span>
                     </button>
@@ -3078,7 +3592,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
                 <h2 class="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">Dernières modifications</h2>
                 <div class="space-y-0.5">
                   ${recent.map(n => `
-                    <button onclick="App.openNote('${n.id}')" class="w-full text-left px-2.5 py-2 rounded-lg hover:bg-zinc-100/80 dark:hover:bg-zinc-800/70 flex items-center justify-between gap-2 text-[13px] transition-colors">
+                    <button onclick="App.openNote('${Utils.escAttrJs(n.id)}')" class="w-full text-left px-2.5 py-2 rounded-lg hover:bg-zinc-100/80 dark:hover:bg-zinc-800/70 flex items-center justify-between gap-2 text-[13px] transition-colors">
                       <span class="flex items-center gap-2 text-zinc-800 dark:text-zinc-200 truncate"><span class="text-zinc-400">${Icons.file}</span><span class="truncate">${Utils.esc(n.title)}</span></span>
                       <span class="text-[11px] text-zinc-400 tabular-nums shrink-0">${Utils.formatDateShort(n.updated_at)}</span>
                     </button>
@@ -3110,6 +3624,9 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
 
       /* ---- VUE 2 : ÉDITEUR / LECTEUR DE NOTE ---- */
       renderNoteView(container) {
+        // La saisie en attente doit être en base avant de relire la note,
+        // sinon l'éditeur ré-affiché perdait les derniers caractères tapés.
+        this.flushEditor();
         const note = this.state.activeNoteId ? DB.get('SELECT * FROM notes WHERE id = ?', [this.state.activeNoteId]) : null;
         if (!note) {
           container.innerHTML = '<div class="text-center py-16 text-xs text-zinc-400">Aucune note sélectionnée.</div>';
@@ -3125,10 +3642,10 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
             <div class="flex flex-wrap items-center justify-between gap-2.5 pb-3 border-b border-zinc-200/80 dark:border-zinc-800 shrink-0 text-xs">
               <div class="flex items-center flex-wrap gap-1.5 text-zinc-500">
                 <button onclick="App.openFilterList('inbox', null, 'Boîte de réception')" class="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors">Boîte de réception</button>
-                ${path.map(p => `<span class="text-zinc-300 dark:text-zinc-700">/</span><button onclick="App.openFolderNotes('${p.id}', '${Utils.escAttrJs(p.name)}')" class="hover:text-zinc-900 dark:hover:text-zinc-100 font-medium text-zinc-700 dark:text-zinc-300 transition-colors">${Utils.esc(p.name)} <span class="text-[10px] text-zinc-400">N${p.depth}</span></button>`).join('')}
+                ${path.map(p => `<span class="text-zinc-300 dark:text-zinc-700">/</span><button onclick="App.openFolderNotes('${Utils.escAttrJs(p.id)}', '${Utils.escAttrJs(p.name)}')" class="hover:text-zinc-900 dark:hover:text-zinc-100 font-medium text-zinc-700 dark:text-zinc-300 transition-colors">${Utils.esc(p.name)} <span class="text-[10px] text-zinc-400">N${p.depth}</span></button>`).join('')}
                 <select id="note-folder-select" class="ml-2 px-2 py-1 rounded-md bg-white dark:bg-zinc-900 text-[11px] text-zinc-700 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 focus:outline-none focus:border-zinc-400">
                   <option value="">Classer : Boîte de réception</option>
-                  ${allFolders.map(f => `<option value="${f.id}" ${note.folder_id === f.id ? 'selected' : ''}>${'— '.repeat(f.depth - 1)}${Utils.esc(f.name)} (N${f.depth})</option>`).join('')}
+                  ${allFolders.map(f => `<option value="${Utils.esc(f.id)}" ${note.folder_id === f.id ? 'selected' : ''}>${'— '.repeat(f.depth - 1)}${Utils.esc(f.name)} (N${f.depth})</option>`).join('')}
                 </select>
               </div>
               <div class="flex items-center gap-1.5">
@@ -3138,9 +3655,9 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
                     <button onclick="App.setEditorMode('${m}')" class="px-2.5 py-1 rounded-md transition-all ${this.state.editorMode === m ? 'bg-white dark:bg-zinc-700 text-zinc-900 dark:text-zinc-100 font-medium shadow-sm' : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'}">${m === 'edit' ? 'Édition' : m === 'split' ? 'Scindé' : 'Aperçu'}</button>
                   `).join('')}
                 </div>
-                <button onclick="App.togglePinNote('${note.id}')" title="${note.pinned ? 'Désépingler' : 'Épingler'}" class="p-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 ${note.pinned ? 'text-zinc-900 dark:text-zinc-100' : 'text-zinc-400'} transition-colors">${note.pinned ? Icons.pinFilled : Icons.pin}</button>
-                <button onclick="App.exportNoteMd('${note.id}')" title="Exporter en Markdown (.md)" class="px-2 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 font-mono text-[11px] transition-colors">.md</button>
-                <button onclick="App.confirmDeleteNote('${note.id}')" title="Supprimer la note" class="p-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:border-rose-200 text-zinc-400 hover:text-rose-600 transition-colors">${Icons.trash}</button>
+                <button onclick="App.togglePinNote('${Utils.escAttrJs(note.id)}')" title="${note.pinned ? 'Désépingler' : 'Épingler'}" class="p-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 ${note.pinned ? 'text-zinc-900 dark:text-zinc-100' : 'text-zinc-400'} transition-colors">${note.pinned ? Icons.pinFilled : Icons.pin}</button>
+                <button onclick="App.exportNoteMd('${Utils.escAttrJs(note.id)}')" title="Exporter en Markdown (.md)" class="px-2 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 font-mono text-[11px] transition-colors">.md</button>
+                <button onclick="App.confirmDeleteNote('${Utils.escAttrJs(note.id)}')" title="Supprimer la note" class="p-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:border-rose-200 text-zinc-400 hover:text-rose-600 transition-colors">${Icons.trash}</button>
               </div>
             </div>
 
@@ -3158,12 +3675,14 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         `;
 
         document.getElementById('note-folder-select').addEventListener('change', (e) => {
+          this.flushEditor();
           DB.updateNote(note.id, { folder_id: e.target.value || null }, false);
           this.renderAll();
         });
 
         let editTimer;
-        const onEdit = () => {
+        const onEdit = (e) => {
+          if (e && e.target && e.target.id === 'note-title-input') this.pendingTitleNoteId = note.id;
           const titleEl = document.getElementById('note-title-input');
           const contentEl = document.getElementById('note-content-input');
           const newTitle = titleEl ? titleEl.value : note.title;
@@ -3176,14 +3695,38 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           if (topTitle) topTitle.textContent = newTitle.trim() || 'Sans titre';
 
           clearTimeout(editTimer);
-          editTimer = setTimeout(() => {
+          const save = () => {
+            clearTimeout(editTimer);
+            if (this.pendingEditorSave === save) this.pendingEditorSave = null;
+            if (!DB.get('SELECT id FROM notes WHERE id = ?', [note.id])) return;
             DB.updateNote(note.id, { title: newTitle, content: newContent }, true);
             this.renderSidebar();
             this.renderInspector();
-          }, 450);
+          };
+          this.pendingEditorSave = save;
+          editTimer = setTimeout(save, 450);
         };
 
-        document.getElementById('note-title-input').addEventListener('input', onEdit);
+        const titleInput = document.getElementById('note-title-input');
+        titleInput.addEventListener('input', onEdit);
+        // Fin de saisie du titre (Entrée / perte du focus) : mise à jour du slug et des liens entrants.
+        titleInput.addEventListener('change', () => {
+          this.flushEditor();
+          if (this.pendingTitleNoteId === note.id) {
+            this.pendingTitleNoteId = null;
+            if (DB.syncNoteSlug(note.id)) {
+              Utils.toast('Note renommée : liens [[…]] entrants mis à jour', 'info');
+              this.renderSidebar();
+              this.renderInspector();
+              const preview = document.getElementById('note-preview-pane');
+              const contentEl = document.getElementById('note-content-input');
+              const freshSlugs = new Set(DB.all('SELECT slug FROM notes').map(r => r.slug));
+              slugs.clear();
+              freshSlugs.forEach(x => slugs.add(x));
+              if (preview) preview.innerHTML = Markdown.render(contentEl ? contentEl.value : note.content, slugs);
+            }
+          }
+        });
         const contentInput = document.getElementById('note-content-input');
         if (contentInput) contentInput.addEventListener('input', onEdit);
 
@@ -3195,9 +3738,13 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
             const tg = e.target.closest('[data-tag]');
             if (tg) { this.openFilterList('tag', tg.dataset.tag, '#' + tg.dataset.tag); return; }
             if (e.target.matches('input[data-md-line]')) {
+              // Écrire d'abord la saisie en attente : sinon elle écrasait ensuite la case cochée.
+              this.flushEditor();
               const lineIdx = parseInt(e.target.dataset.mdLine, 10);
               const fresh = DB.get('SELECT content FROM notes WHERE id = ?', [note.id]);
+              if (!fresh) return;
               const lines = fresh.content.split('\n');
+              if (!Markdown.TASK_LINE_RE.test(lines[lineIdx] || '')) { this.renderAll(); return; }
               lines[lineIdx] = lines[lineIdx].replace(/\[([ xX])\]/, e.target.checked ? '[x]' : '[ ]');
               DB.updateNote(note.id, { content: lines.join('\n') }, false);
               this.renderAll();
@@ -3207,6 +3754,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
       },
 
       setEditorMode(mode) {
+        this.flushEditor();
         this.state.editorMode = mode;
         this.renderWorkspace();
       },
@@ -3269,9 +3817,9 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         const renderTaskCard = (t) => `
           <div class="group px-4 py-3 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 flex items-start justify-between gap-3 text-[13px] transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
             <div class="flex items-start gap-3 min-w-0 flex-1">
-              <input type="checkbox" ${t.status === 'done' ? 'checked' : ''} onclick="App.toggleTask('${t.id}')" class="mt-1 rounded accent-zinc-900 dark:accent-zinc-100 cursor-pointer">
+              <input type="checkbox" ${t.status === 'done' ? 'checked' : ''} onclick="App.toggleTask('${Utils.escAttrJs(t.id)}')" class="mt-1 rounded accent-zinc-900 dark:accent-zinc-100 cursor-pointer">
               <div class="min-w-0 flex-1">
-                <button onclick="App.openTaskModal('${t.id}')" class="text-left font-medium hover:underline ${t.status === 'done' ? 'line-through text-zinc-400' : 'text-zinc-900 dark:text-zinc-100'}">${Utils.esc(t.title)}</button>
+                <button onclick="App.openTaskModal('${Utils.escAttrJs(t.id)}')" class="text-left font-medium hover:underline ${t.status === 'done' ? 'line-through text-zinc-400' : 'text-zinc-900 dark:text-zinc-100'}">${Utils.esc(t.title)}</button>
                 <div class="flex flex-wrap items-center gap-2 mt-1.5 text-[11px] text-zinc-500">
                   ${Utils.priorityBadge(t.priority)}
                   ${t.due_date ? `<span class="tabular-nums ${t.due_date < Utils.todayStr(0) && t.status !== 'done' ? 'text-rose-600 dark:text-rose-400 font-medium' : ''}">Éch. ${Utils.formatDateShort(t.due_date)}</span>` : ''}
@@ -3279,11 +3827,11 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
                   ${t.recurrence ? `<span class="text-zinc-500">${Icons.repeat} ${t.recurrence}</span>` : ''}
                   ${t.sub_total > 0 ? `<span class="font-mono tabular-nums px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-[10px]">${t.sub_done}/${t.sub_total}</span>` : ''}
                   ${t.source === 'markdown' ? '<span class="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 border border-zinc-200/80 dark:border-zinc-700 text-zinc-600 dark:text-zinc-400 font-mono text-[10px]">MD</span>' : ''}
-                  ${t.note_title ? `<button onclick="App.openNote('${t.note_id}')" class="text-blue-700 dark:text-blue-400 hover:underline">${Utils.esc(t.note_title)}</button>` : ''}
+                  ${t.note_title ? `<button onclick="App.openNote('${Utils.escAttrJs(t.note_id)}')" class="text-blue-700 dark:text-blue-400 hover:underline">${Utils.esc(t.note_title)}</button>` : ''}
                 </div>
               </div>
             </div>
-            <button onclick="App.openTaskModal('${t.id}')" title="Modifier" class="opacity-0 group-hover:opacity-100 p-1.5 rounded-md text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-all">${Icons.edit}</button>
+            <button onclick="App.openTaskModal('${Utils.escAttrJs(t.id)}')" title="Modifier" class="opacity-0 group-hover:opacity-100 p-1.5 rounded-md text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-all">${Icons.edit}</button>
           </div>
         `;
 
@@ -3315,7 +3863,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
               <div class="p-3 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 flex flex-wrap items-center gap-2.5 text-xs shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
                 <select onchange="App.state.taskFolderFilter=this.value; App.renderWorkspace()" class="px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 focus:outline-none">
                   <option value="">Tous les dossiers</option>
-                  ${folders.map(f => `<option value="${f.id}" ${this.state.taskFolderFilter === f.id ? 'selected' : ''}>${'— '.repeat(f.depth - 1)}${Utils.esc(f.name)} (N${f.depth})</option>`).join('')}
+                  ${folders.map(f => `<option value="${Utils.esc(f.id)}" ${this.state.taskFolderFilter === f.id ? 'selected' : ''}>${'— '.repeat(f.depth - 1)}${Utils.esc(f.name)} (N${f.depth})</option>`).join('')}
                 </select>
                 <label class="flex items-center gap-1.5 text-zinc-600 dark:text-zinc-400 cursor-pointer px-1">
                   <input type="checkbox" ${this.state.taskIncludeSubfolders ? 'checked' : ''} onchange="App.state.taskIncludeSubfolders=this.checked; App.renderWorkspace()" class="rounded accent-zinc-900 dark:accent-zinc-100">
@@ -3357,11 +3905,11 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
                       <div class="space-y-2">
                         ${colTasks.map(t => `
                           <div class="p-3 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 text-xs space-y-2.5 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
-                            <button onclick="App.openTaskModal('${t.id}')" class="text-left font-medium text-zinc-900 dark:text-zinc-100 hover:underline block leading-snug">${Utils.esc(t.title)}</button>
+                            <button onclick="App.openTaskModal('${Utils.escAttrJs(t.id)}')" class="text-left font-medium text-zinc-900 dark:text-zinc-100 hover:underline block leading-snug">${Utils.esc(t.title)}</button>
                             <div class="flex items-center justify-between gap-2 text-[11px] text-zinc-500">
                               <span class="flex items-center gap-1.5">${Utils.priorityBadge(t.priority)} ${t.due_date ? '<span class="tabular-nums">' + Utils.formatDateShort(t.due_date) + '</span>' : ''}</span>
-                              <select onchange="App.changeTaskStatus('${t.id}', this.value)" class="bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded px-1.5 py-0.5 text-[10px] text-zinc-700 dark:text-zinc-300 focus:outline-none">
-                                ${boardCols.map(c => `<option value="${c.id}" ${t.status === c.id ? 'selected' : ''}>${c.label}</option>`).join('')}
+                              <select onchange="App.changeTaskStatus('${Utils.escAttrJs(t.id)}', this.value)" class="bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded px-1.5 py-0.5 text-[10px] text-zinc-700 dark:text-zinc-300 focus:outline-none">
+                                ${boardCols.map(c => `<option value="${Utils.esc(c.id)}" ${t.status === c.id ? 'selected' : ''}>${c.label}</option>`).join('')}
                               </select>
                             </div>
                           </div>
@@ -3386,12 +3934,10 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
       },
 
       changeTaskStatus(taskId, status) {
-        if (status === 'done') {
-          const t = DB.get('SELECT status FROM tasks WHERE id = ?', [taskId]);
-          if (t && t.status !== 'done') { this.toggleTask(taskId); return; }
-        }
-        DB.run('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?', [status, Utils.nowIso(), taskId]);
-        Storage.scheduleSave();
+        // Passe par DB.setTaskStatus : completed_at remis à zéro en quittant « Terminé »,
+        // récurrence et ligne Markdown de la note mises à jour.
+        this.flushEditor();
+        DB.setTaskStatus(taskId, status);
         this.renderAll();
       },
 
@@ -3427,12 +3973,15 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
 
         const today = Utils.todayStr(0);
         const in7 = Utils.todayStr(7);
+        // Les tâches annulées ne sont plus affichées « En retard » : elles rejoignent les terminées.
+        const closed = (t) => t.status === 'done' || t.status === 'cancelled';
+        const open = dated.filter(t => !closed(t));
         const groups = [
-          { title: 'En retard', dot: 'bg-rose-500', items: dated.filter(t => t.status !== 'done' && t.due_date.slice(0, 10) < today) },
-          { title: "Aujourd'hui", dot: 'bg-zinc-900 dark:bg-zinc-100', items: dated.filter(t => t.status !== 'done' && t.due_date.slice(0, 10) === today) },
-          { title: '7 prochains jours', dot: 'bg-amber-500', items: dated.filter(t => t.status !== 'done' && t.due_date.slice(0, 10) > today && t.due_date.slice(0, 10) <= in7) },
-          { title: 'Plus tard', dot: 'bg-zinc-400', items: dated.filter(t => t.status !== 'done' && t.due_date.slice(0, 10) > in7) },
-          { title: 'Terminées', dot: 'bg-emerald-500', items: dated.filter(t => t.status === 'done') }
+          { title: 'En retard', dot: 'bg-rose-500', items: open.filter(t => t.due_date.slice(0, 10) < today) },
+          { title: "Aujourd'hui", dot: 'bg-zinc-900 dark:bg-zinc-100', items: open.filter(t => t.due_date.slice(0, 10) === today) },
+          { title: '7 prochains jours', dot: 'bg-amber-500', items: open.filter(t => t.due_date.slice(0, 10) > today && t.due_date.slice(0, 10) <= in7) },
+          { title: 'Plus tard', dot: 'bg-zinc-400', items: open.filter(t => t.due_date.slice(0, 10) > in7) },
+          { title: 'Terminées / annulées', dot: 'bg-emerald-500', items: dated.filter(closed) }
         ];
 
         container.innerHTML = `
@@ -3449,7 +3998,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
               <div class="flex items-center gap-2.5">
                 <select onchange="App.state.scheduleFolderFilter=this.value; App.renderWorkspace()" class="px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 focus:outline-none">
                   <option value="">Tous les dossiers</option>
-                  ${folders.map(f => `<option value="${f.id}" ${this.state.scheduleFolderFilter === f.id ? 'selected' : ''}>${'— '.repeat(f.depth - 1)}${Utils.esc(f.name)} (N${f.depth})</option>`).join('')}
+                  ${folders.map(f => `<option value="${Utils.esc(f.id)}" ${this.state.scheduleFolderFilter === f.id ? 'selected' : ''}>${'— '.repeat(f.depth - 1)}${Utils.esc(f.name)} (N${f.depth})</option>`).join('')}
                 </select>
                 <label class="flex items-center gap-1.5 text-zinc-600 dark:text-zinc-400 cursor-pointer">
                   <input type="checkbox" ${this.state.scheduleIncludeSubfolders ? 'checked' : ''} onchange="App.state.scheduleIncludeSubfolders=this.checked; App.renderWorkspace()" class="rounded accent-zinc-900 dark:accent-zinc-100">
@@ -3473,10 +4022,10 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
                 ${g.items.length ? `<div class="space-y-1.5">${g.items.map(t => `
                   <div class="px-4 py-3 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 flex items-center justify-between gap-3 text-[13px] shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
                     <div class="flex items-center gap-3 min-w-0">
-                      <input type="checkbox" ${t.status === 'done' ? 'checked' : ''} onclick="App.toggleTask('${t.id}')" class="rounded accent-zinc-900 dark:accent-zinc-100 cursor-pointer">
+                      <input type="checkbox" ${t.status === 'done' ? 'checked' : ''} onclick="App.toggleTask('${Utils.escAttrJs(t.id)}')" class="rounded accent-zinc-900 dark:accent-zinc-100 cursor-pointer">
                       <div class="min-w-0">
-                        <button onclick="App.openTaskModal('${t.id}')" class="font-medium hover:underline truncate block text-left ${t.status === 'done' ? 'line-through text-zinc-400' : 'text-zinc-900 dark:text-zinc-100'}">${Utils.esc(t.title)}</button>
-                        ${t.note_title ? `<button onclick="App.openNote('${t.note_id}')" class="text-[11px] text-blue-700 dark:text-blue-400 hover:underline mt-0.5 block">${Utils.esc(t.note_title)}</button>` : ''}
+                        <button onclick="App.openTaskModal('${Utils.escAttrJs(t.id)}')" class="font-medium hover:underline truncate block text-left ${closed(t) ? 'line-through text-zinc-400' : 'text-zinc-900 dark:text-zinc-100'}">${Utils.esc(t.title)}</button>
+                        ${t.note_title ? `<button onclick="App.openNote('${Utils.escAttrJs(t.note_id)}')" class="text-[11px] text-blue-700 dark:text-blue-400 hover:underline mt-0.5 block">${Utils.esc(t.note_title)}</button>` : ''}
                       </div>
                     </div>
                     <div class="flex items-center gap-2 shrink-0 text-[11px]">
@@ -3497,6 +4046,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           const due_date = document.getElementById('quick-due-date').value;
           if (!title || !due_date) return;
           DB.createTask({ title, due_date, folder_id: this.state.scheduleFolderFilter || null });
+          document.getElementById('quick-due-title').value = '';
           Utils.toast('Échéance ajoutée', 'success');
           this.renderAll();
         });
@@ -3526,12 +4076,22 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           `);
         } else if (f.type === 'broken') {
           brokenLinks = DB.all(`
-            SELECT l.target_slug, n.id AS source_id, n.title AS source_title
+            SELECT l.target_slug, n.id AS source_id, n.title AS source_title, n.content AS source_content
             FROM links l
             JOIN notes n ON n.id = l.source_id
             LEFT JOIN notes t ON t.slug = l.target_slug
             WHERE t.id IS NULL
-          `);
+          `).map(b => {
+            // Retrouver le texte d'origine du lien : « Créer la note » utilisait
+            // le slug (« architecture-chiffrement ») comme titre.
+            let label = b.target_slug;
+            const re = /\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/g;
+            let m;
+            while ((m = re.exec(b.source_content || '')) !== null) {
+              if (Utils.slugify(m[1].trim()) === b.target_slug) { label = m[1].trim(); break; }
+            }
+            return { ...b, label };
+          });
         } else if (f.type === 'search') {
           notes = DB.searchNotes(f.value);
         } else {
@@ -3552,18 +4112,18 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
                 ${brokenLinks.map(b => `
                   <div class="px-4 py-3 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 flex items-center justify-between gap-3 text-xs shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
                     <div class="min-w-0">
-                      <span class="font-mono text-rose-600 dark:text-rose-400 font-medium">[[${Utils.esc(b.target_slug)}]]</span>
+                      <span class="font-mono text-rose-600 dark:text-rose-400 font-medium">[[${Utils.esc(b.label)}]]</span>
                       <span class="text-zinc-400 mx-1.5">cité dans</span>
-                      <button onclick="App.openNote('${b.source_id}')" class="text-blue-700 dark:text-blue-400 hover:underline font-medium">${Utils.esc(b.source_title)}</button>
+                      <button onclick="App.openNote('${Utils.escAttrJs(b.source_id)}')" class="text-blue-700 dark:text-blue-400 hover:underline font-medium">${Utils.esc(b.source_title)}</button>
                     </div>
-                    <button onclick="App.openOrCreateWikiLink('${Utils.escAttrJs(b.target_slug)}')" class="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-900 text-[11px] font-medium shrink-0 transition-colors">Créer la note</button>
+                    <button onclick="App.openOrCreateWikiLink('${Utils.escAttrJs(b.label)}')" class="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-900 text-[11px] font-medium shrink-0 transition-colors">Créer la note</button>
                   </div>
                 `).join('') || '<div class="py-12 text-center text-xs text-zinc-400 rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800">Aucun lien brisé détecté.</div>'}
               </div>
             ` : `
               <div class="space-y-2">
                 ${notes.map(n => `
-                  <button onclick="App.openNote('${n.id}')" class="w-full text-left p-4 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 hover:border-zinc-400 dark:hover:border-zinc-600 transition-colors block shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+                  <button onclick="App.openNote('${Utils.escAttrJs(n.id)}')" class="w-full text-left p-4 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 hover:border-zinc-400 dark:hover:border-zinc-600 transition-colors block shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
                     <div class="flex items-center justify-between gap-3">
                       <span class="flex items-center gap-2 font-semibold text-sm text-zinc-900 dark:text-zinc-100">
                         ${n.pinned ? `<span class="text-zinc-400">${Icons.pinFilled}</span>` : ''}
@@ -3571,7 +4131,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
                       </span>
                       <span class="text-[11px] text-zinc-400 tabular-nums shrink-0">${Utils.formatDateShort(n.updated_at)}</span>
                     </div>
-                    <p class="text-xs text-zinc-500 dark:text-zinc-400 mt-1.5 line-clamp-2 leading-relaxed">${n.excerpt ? n.excerpt : Utils.esc((n.content || '').slice(0, 160))}</p>
+                    <p class="text-xs text-zinc-500 dark:text-zinc-400 mt-1.5 line-clamp-2 leading-relaxed">${n.excerptHtml !== undefined ? n.excerptHtml : Utils.esc((n.content || '').slice(0, 160))}</p>
                   </button>
                 `).join('') || '<div class="py-12 text-center text-xs text-zinc-400 rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800">Aucune note dans cette vue.</div>'}
               </div>
@@ -3590,7 +4150,10 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           return;
         }
         const note = DB.get('SELECT * FROM notes WHERE id = ?', [this.state.activeNoteId]);
-        if (!note) return;
+        if (!note) {
+          box.innerHTML = '<p class="text-zinc-400 leading-relaxed">Note introuvable.</p>';
+          return;
+        }
 
         const noteTasks = DB.all('SELECT * FROM tasks WHERE note_id = ? AND parent_task_id IS NULL ORDER BY status ASC, priority ASC', [note.id]);
         const backlinks = DB.all(`
@@ -3599,13 +4162,13 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           WHERE l.target_slug = ? AND n.id != ?
         `, [note.slug, note.id]);
 
-        const unlinked = DB.all(`
+        // Recherche des mentions en JavaScript : lower() de SQLite ignore les
+        // accents majuscules, et un titre très court correspondait à tout.
+        const unlinked = note.title.trim().length < 3 ? [] : DB.all(`
           SELECT n.id, n.title, n.content FROM notes n
           WHERE n.id != ? AND n.archived = 0
-            AND instr(lower(n.content), lower(?)) > 0
             AND NOT EXISTS (SELECT 1 FROM links l WHERE l.source_id = n.id AND l.target_slug = ?)
-          LIMIT 8
-        `, [note.id, note.title, note.slug]);
+        `, [note.id, note.slug]).filter(n => this.findMention(n.content, note.title) >= 0).slice(0, 8);
 
         const toc = Markdown.extractTOC(note.content);
         const revisions = DB.all('SELECT id, saved_at FROM revisions WHERE note_id = ? ORDER BY id DESC LIMIT 8', [note.id]);
@@ -3615,12 +4178,12 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           <section class="space-y-2">
             <div class="flex items-center justify-between">
               <h3 class="font-semibold uppercase tracking-wider text-[10px] text-zinc-400">Tâches liées (${noteTasks.length})</h3>
-              <button onclick="App.openTaskModal(null, '${note.id}')" class="text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 text-[11px] font-medium">+ Ajouter</button>
+              <button onclick="App.openTaskModal(null, '${Utils.escAttrJs(note.id)}')" class="text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 text-[11px] font-medium">+ Ajouter</button>
             </div>
             ${noteTasks.length ? noteTasks.map(t => `
               <div class="flex items-start gap-2 py-1">
-                <input type="checkbox" ${t.status === 'done' ? 'checked' : ''} onclick="App.toggleTask('${t.id}')" class="mt-0.5 rounded accent-zinc-900 dark:accent-zinc-100 cursor-pointer">
-                <button onclick="App.openTaskModal('${t.id}')" class="text-left hover:underline ${t.status === 'done' ? 'line-through text-zinc-400' : 'text-zinc-700 dark:text-zinc-300'}">${Utils.esc(t.title)}</button>
+                <input type="checkbox" ${t.status === 'done' ? 'checked' : ''} onclick="App.toggleTask('${Utils.escAttrJs(t.id)}')" class="mt-0.5 rounded accent-zinc-900 dark:accent-zinc-100 cursor-pointer">
+                <button onclick="App.openTaskModal('${Utils.escAttrJs(t.id)}')" class="text-left hover:underline ${t.status === 'done' ? 'line-through text-zinc-400' : 'text-zinc-700 dark:text-zinc-300'}">${Utils.esc(t.title)}</button>
               </div>
             `).join('') : '<p class="text-zinc-400">Aucune tâche liée.</p>'}
           </section>
@@ -3629,7 +4192,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           <section class="space-y-2 pt-4 border-t border-zinc-200/80 dark:border-zinc-800">
             <h3 class="font-semibold uppercase tracking-wider text-[10px] text-zinc-400">Rétroliens (${backlinks.length})</h3>
             ${backlinks.length ? backlinks.map(b => `
-              <button onclick="App.openNote('${b.id}')" class="w-full text-left p-2.5 rounded-lg bg-zinc-50 dark:bg-zinc-800/60 border border-zinc-200/70 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 block transition-colors">
+              <button onclick="App.openNote('${Utils.escAttrJs(b.id)}')" class="w-full text-left p-2.5 rounded-lg bg-zinc-50 dark:bg-zinc-800/60 border border-zinc-200/70 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 block transition-colors">
                 <div class="font-medium text-blue-700 dark:text-blue-400">${Utils.esc(b.title)}</div>
                 <div class="text-[11px] text-zinc-500 truncate mt-0.5">${Utils.esc(b.content.slice(0, 90))}</div>
               </button>
@@ -3641,8 +4204,8 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
             <h3 class="font-semibold uppercase tracking-wider text-[10px] text-zinc-400">Mentions non liées (${unlinked.length})</h3>
             ${unlinked.length ? unlinked.map(u => `
               <div class="p-2.5 rounded-lg bg-zinc-50 dark:bg-zinc-800/60 border border-zinc-200/70 dark:border-zinc-800 space-y-2">
-                <button onclick="App.openNote('${u.id}')" class="font-medium text-zinc-800 dark:text-zinc-200 hover:underline block">${Utils.esc(u.title)}</button>
-                <button onclick="App.convertMentionToLink('${u.id}', '${Utils.escAttrJs(note.title)}')" class="px-2 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 text-white text-[10px] font-medium transition-colors">Convertir en [[lien]]</button>
+                <button onclick="App.openNote('${Utils.escAttrJs(u.id)}')" class="font-medium text-zinc-800 dark:text-zinc-200 hover:underline block">${Utils.esc(u.title)}</button>
+                <button onclick="App.convertMentionToLink('${Utils.escAttrJs(u.id)}', '${Utils.escAttrJs(note.title)}')" class="px-2 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 text-white text-[10px] font-medium transition-colors">Convertir en [[lien]]</button>
               </div>
             `).join('') : '<p class="text-zinc-400">Aucune mention non liée.</p>'}
           </section>
@@ -3651,7 +4214,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           <section class="space-y-1.5 pt-4 border-t border-zinc-200/80 dark:border-zinc-800">
             <h3 class="font-semibold uppercase tracking-wider text-[10px] text-zinc-400">Table des matières</h3>
             ${toc.length ? toc.map(h => `
-              <button onclick="document.getElementById('${h.id}')?.scrollIntoView({behavior:'smooth'})" class="block text-left text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 truncate w-full py-0.5 transition-colors" style="padding-left:${(h.level - 1) * 10}px">${Utils.esc(h.text)}</button>
+              <button onclick="document.getElementById('${Utils.escAttrJs(h.id)}')?.scrollIntoView({behavior:'smooth'})" class="block text-left text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 truncate w-full py-0.5 transition-colors" style="padding-left:${(h.level - 1) * 10}px">${Utils.esc(h.text)}</button>
             `).join('') : '<p class="text-zinc-400">Aucun titre.</p>'}
           </section>
 
@@ -3661,24 +4224,56 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
             ${revisions.map(r => `
               <div class="flex items-center justify-between text-[11px] py-1">
                 <span class="text-zinc-500 font-mono tabular-nums">${new Date(r.saved_at).toLocaleString('fr-FR', { day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit' })}</span>
-                <button onclick="App.restoreRevision(${r.id}, '${note.id}')" class="text-blue-700 dark:text-blue-400 hover:underline font-medium">Restaurer</button>
+                <button onclick="App.restoreRevision(${r.id}, '${Utils.escAttrJs(note.id)}')" class="text-blue-700 dark:text-blue-400 hover:underline font-medium">Restaurer</button>
               </div>
             `).join('')}
           </section>
         `;
       },
 
+      /**
+       * Position de la première mention « mot entier » de title dans content,
+       * hors [[liens]] et hors code ; -1 si absente.
+       */
+      findMention(content, title) {
+        const text = String(content || '');
+        const escaped = title.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (!escaped) return -1;
+        const protectedRanges = [];
+        const prot = /\[\[[^\]]*\]\]|```[\s\S]*?```|`[^`\n]+`/g;
+        let m;
+        while ((m = prot.exec(text)) !== null) protectedRanges.push([m.index, m.index + m[0].length]);
+        const re = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'giu');
+        while ((m = re.exec(text)) !== null) {
+          const at = m.index;
+          if (!protectedRanges.some(([a, b]) => at >= a && at < b)) return at;
+        }
+        return -1;
+      },
+
       convertMentionToLink(sourceNoteId, targetTitle) {
+        this.flushEditor();
         const src = DB.get('SELECT * FROM notes WHERE id = ?', [sourceNoteId]);
         if (!src) return;
-        const escaped = targetTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const updated = src.content.replace(new RegExp(escaped, 'i'), `[[${targetTitle}]]`);
+        // Remplacement positionnel : avant, un « $ » dans le titre était interprété
+        // comme motif de remplacement, et la mention pouvait être prise à
+        // l'intérieur d'un mot ou d'un autre [[lien]].
+        const at = this.findMention(src.content, targetTitle);
+        if (at < 0) {
+          Utils.toast('Mention introuvable', 'warn');
+          return;
+        }
+        const len = targetTitle.trim().length;
+        const original = src.content.slice(at, at + len);
+        const link = original === targetTitle.trim() ? `[[${original}]]` : `[[${targetTitle.trim()}|${original}]]`;
+        const updated = src.content.slice(0, at) + link + src.content.slice(at + len);
         DB.updateNote(sourceNoteId, { content: updated }, true);
         Utils.toast('Mention convertie en WikiLink', 'success');
         this.renderAll();
       },
 
       restoreRevision(revId, noteId) {
+        this.flushEditor();
         const rev = DB.get('SELECT content FROM revisions WHERE id = ?', [revId]);
         if (!rev) return;
         DB.updateNote(noteId, { content: rev.content }, true);
@@ -3706,22 +4301,28 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
       },
 
       toggleTask(id) {
+        this.flushEditor();
         DB.toggleTaskDone(id);
         this.renderAll();
       },
 
       postponeTask(id, days) {
+        this.flushEditor();
         const t = DB.get('SELECT due_date, scheduled_date FROM tasks WHERE id = ?', [id]);
         if (!t) return;
         const next = Utils.todayStr(days);
-        DB.run('UPDATE tasks SET scheduled_date = ?, due_date = CASE WHEN due_date IS NOT NULL AND due_date < ? THEN ? ELSE due_date END, updated_at = ? WHERE id = ?',
-          [next, next, next, Utils.nowIso(), id]);
-        Storage.scheduleSave();
+        // Via DB.updateTask : pour une tâche Markdown, la ligne de la note est
+        // réécrite (sinon le report était annulé à la modification suivante).
+        DB.updateTask(id, {
+          scheduled_date: next,
+          due_date: t.due_date && t.due_date.slice(0, 10) < next ? next : t.due_date
+        });
         Utils.toast(`Tâche reportée au ${Utils.formatDateShort(next)}`, 'info');
         this.renderAll();
       },
 
-      openModal(title, bodyHtml, { wide = false } = {}) {
+      openModal(title, bodyHtml, { wide = false, kind = 'generic' } = {}) {
+        this.state.modalKind = kind;
         const box = document.getElementById('generic-modal-box');
         if (box) {
           box.classList.toggle('max-w-2xl', wide);
@@ -3732,7 +4333,10 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         document.getElementById('generic-modal').classList.remove('hidden');
       },
 
-      closeModal() {
+      /** kind facultatif : ne ferme que si la modale ouverte est de ce type. */
+      closeModal(kind = null) {
+        if (kind && this.state.modalKind !== kind) return;
+        this.state.modalKind = null;
         document.getElementById('generic-modal').classList.add('hidden');
       },
 
@@ -3790,9 +4394,33 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           <p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">Supprimer « <strong class="text-zinc-900 dark:text-zinc-100">${Utils.esc(name)}</strong> » et ses sous-dossiers ? Les notes contenues seront déplacées vers la <strong class="text-zinc-900 dark:text-zinc-100">Boîte de réception</strong>.</p>
           <div class="flex justify-end gap-2 pt-2">
             <button onclick="App.closeModal()" class="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">Annuler</button>
-            <button onclick="DB.deleteFolder('${id}'); App.closeModal(); App.renderAll(); Utils.toast('Dossier supprimé', 'info');" class="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium">Supprimer</button>
+            <button onclick="App.deleteFolder('${Utils.escAttrJs(id)}')" class="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium">Supprimer</button>
           </div>
         `);
+      },
+
+      deleteFolder(id) {
+        this.flushEditor();
+        const removed = new Set(DB.all(`
+          WITH RECURSIVE tree(id) AS (
+            SELECT id FROM folders WHERE id = ?
+            UNION ALL
+            SELECT f.id FROM folders f JOIN tree ON f.parent_id = tree.id
+          )
+          SELECT id FROM tree
+        `, [id]).map(r => r.id));
+        DB.deleteFolder(id);
+        // Filtres pointant vers un dossier supprimé : revenir à « tous ».
+        if (removed.has(this.state.taskFolderFilter)) this.state.taskFolderFilter = '';
+        if (removed.has(this.state.scheduleFolderFilter)) this.state.scheduleFolderFilter = '';
+        removed.forEach(fid => this.state.expandedFolders.delete(fid));
+        this.closeModal();
+        if (this.state.view === 'notes_list' && this.state.listFilter?.type === 'folder' && removed.has(this.state.listFilter.value)) {
+          this.navigate('dashboard');
+        } else {
+          this.renderAll();
+        }
+        Utils.toast('Dossier supprimé', 'info');
       },
 
       confirmDeleteNote(id) {
@@ -3800,50 +4428,86 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           <p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">Cette action supprimera définitivement la note, son historique de révisions et ses tâches extraites du Markdown (un tombstone de synchronisation sera enregistré).</p>
           <div class="flex justify-end gap-2 pt-2">
             <button onclick="App.closeModal()" class="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">Annuler</button>
-            <button onclick="DB.deleteNote('${id}'); App.state.activeNoteId=null; App.closeModal(); App.navigate('dashboard'); Utils.toast('Note supprimée', 'info');" class="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium">Supprimer</button>
+            <button onclick="App.deleteNote('${Utils.escAttrJs(id)}')" class="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium">Supprimer</button>
           </div>
         `);
       },
 
+      deleteNote(id) {
+        // La saisie en attente de la note supprimée ne doit pas être rejouée.
+        this.pendingEditorSave = null;
+        this.pendingTitleNoteId = null;
+        DB.deleteNote(id);
+        this.state.activeNoteId = null;
+        this.closeModal();
+        this.navigate('dashboard');
+        Utils.toast('Note supprimée', 'info');
+      },
+
+      replaceDatabase(kind) {
+        this.pendingEditorSave = null;
+        this.pendingTitleNoteId = null;
+        if (kind === 'demo') DB.resetDemo();
+        else DB.createEmpty();
+        this.state.activeNoteId = null;
+        this.state.taskFolderFilter = '';
+        this.state.scheduleFolderFilter = '';
+        this.state.listFilter = null;
+        this.closeModal();
+        this.navigate('dashboard');
+        Utils.toast(kind === 'demo' ? 'Base de démonstration restaurée' : 'Base vide créée', kind === 'demo' ? 'success' : 'info');
+      },
+
       confirmResetDemo() {
         this.openModal('Réinitialiser la base de démonstration', `
-          <p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">Remplacer la base actuelle par le jeu de données de démonstration initial ?</p>
+          <p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">Remplacer la base actuelle par le jeu de données de démonstration initial ?${WebDAV.isConfigured() ? ' La prochaine synchronisation WebDAV vous demandera s’il faut conserver la version distante ou la remplacer.' : ''}</p>
           <div class="flex justify-end gap-2 pt-2">
             <button onclick="App.closeModal()" class="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">Annuler</button>
-            <button onclick="DB.resetDemo(); App.state.activeNoteId=null; App.closeModal(); App.navigate('dashboard'); Utils.toast('Base de démonstration restaurée', 'success');" class="px-3.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 text-white font-medium">Réinitialiser</button>
+            <button onclick="App.replaceDatabase('demo')" class="px-3.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 text-white font-medium">Réinitialiser</button>
           </div>
         `);
       },
 
       confirmEmptyDb() {
         this.openModal('Créer une base SQLite vide', `
-          <p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">Effacer toutes les données locales actuelles et repartir sur une base SQLite vierge ?</p>
+          <p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">Effacer toutes les données locales actuelles et repartir sur une base SQLite vierge ?${WebDAV.isConfigured() ? ' La prochaine synchronisation WebDAV vous demandera s’il faut conserver la version distante ou la remplacer.' : ''}</p>
           <div class="flex justify-end gap-2 pt-2">
             <button onclick="App.closeModal()" class="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">Annuler</button>
-            <button onclick="DB.createEmpty(); App.state.activeNoteId=null; App.closeModal(); App.navigate('dashboard'); Utils.toast('Base vide créée', 'info');" class="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium">Créer base vide</button>
+            <button onclick="App.replaceDatabase('empty')" class="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium">Créer base vide</button>
           </div>
         `);
       },
 
       /* ---- Modale complète d'édition de tâche + sous-tâches ---- */
       openTaskModal(taskId = null, prefillNoteId = null) {
+        this.flushEditor();
         const task = taskId ? DB.get('SELECT * FROM tasks WHERE id = ?', [taskId]) : null;
+        if (taskId && !task) {
+          Utils.toast('Tâche introuvable (supprimée ou synchronisée entre-temps)', 'warn');
+          this.renderAll();
+          return;
+        }
         const folders = DB.all('SELECT id, name, depth FROM folders ORDER BY depth, name');
         const notes = DB.all('SELECT id, title FROM notes WHERE archived = 0 ORDER BY title');
-        const subtasks = task ? DB.all('SELECT * FROM tasks WHERE parent_task_id = ? ORDER BY created_at ASC', [task.id]) : [];
         const taskTags = task ? DB.all('SELECT tag FROM task_tags WHERE task_id = ?', [task.id]).map(r => r.tag).join(', ') : '';
+        // Tâche extraite du Markdown : seuls les champs représentables dans la ligne
+        // « - [ ] titre @échéance >planif !prio #tag » sont modifiables.
+        const isMd = Boolean(task && task.source === 'markdown');
+        const mdLock = isMd ? 'disabled' : '';
+        const canHaveSubtasks = Boolean(task && !isMd && !task.parent_task_id);
 
-        const fieldClass = 'w-full px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-400';
+        const fieldClass = 'w-full px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-400 disabled:opacity-60';
 
         this.openModal(task ? 'Modifier la tâche' : 'Nouvelle tâche', `
           <form id="task-edit-form" class="space-y-3.5">
+            ${isMd ? `<p class="p-2.5 rounded-lg bg-zinc-50 dark:bg-zinc-800/70 border border-zinc-200/80 dark:border-zinc-700 text-[11px] text-zinc-600 dark:text-zinc-400">Tâche issue du Markdown de la note « ${Utils.esc(notes.find(n => n.id === task.note_id)?.title || '')} » : titre, dates, priorité, étiquettes et statut sont réécrits dans la note.</p>` : ''}
             <div>
               <label class="block text-[11px] font-medium text-zinc-500 mb-1">Titre</label>
               <input id="tf-title" type="text" required value="${Utils.esc(task?.title || '')}" class="${fieldClass}">
             </div>
             <div>
               <label class="block text-[11px] font-medium text-zinc-500 mb-1">Détails</label>
-              <textarea id="tf-details" rows="2" class="${fieldClass}">${Utils.esc(task?.details || '')}</textarea>
+              <textarea id="tf-details" rows="2" ${mdLock} class="${fieldClass}">${Utils.esc(task?.details || '')}</textarea>
             </div>
             <div class="grid grid-cols-2 gap-3">
               <div>
@@ -3862,29 +4526,29 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
               </div>
               <div>
                 <label class="block text-[11px] font-medium text-zinc-500 mb-1">Planifiée le</label>
-                <input id="tf-sched" type="date" value="${task?.scheduled_date ? task.scheduled_date.slice(0,10) : ''}" class="${fieldClass}">
+                <input id="tf-sched" type="date" value="${task?.scheduled_date ? Utils.esc(task.scheduled_date.slice(0,10)) : ''}" class="${fieldClass}">
               </div>
               <div>
                 <label class="block text-[11px] font-medium text-zinc-500 mb-1">Échéance</label>
-                <input id="tf-due" type="date" value="${task?.due_date ? task.due_date.slice(0,10) : ''}" class="${fieldClass}">
+                <input id="tf-due" type="date" value="${task?.due_date ? Utils.esc(task.due_date.slice(0,10)) : ''}" class="${fieldClass}">
               </div>
               <div>
                 <label class="block text-[11px] font-medium text-zinc-500 mb-1">Dossier</label>
-                <select id="tf-folder" class="${fieldClass}">
+                <select id="tf-folder" ${mdLock} class="${fieldClass}">
                   <option value="">Aucun (Boîte de réception)</option>
-                  ${folders.map(f => `<option value="${f.id}" ${task?.folder_id === f.id ? 'selected' : ''}>${'— '.repeat(f.depth - 1)}${Utils.esc(f.name)}</option>`).join('')}
+                  ${folders.map(f => `<option value="${Utils.esc(f.id)}" ${task?.folder_id === f.id ? 'selected' : ''}>${'— '.repeat(f.depth - 1)}${Utils.esc(f.name)}</option>`).join('')}
                 </select>
               </div>
               <div>
                 <label class="block text-[11px] font-medium text-zinc-500 mb-1">Note liée</label>
-                <select id="tf-note" class="${fieldClass}">
+                <select id="tf-note" ${mdLock} class="${fieldClass}">
                   <option value="">Aucune</option>
-                  ${notes.map(n => `<option value="${n.id}" ${(task?.note_id || prefillNoteId) === n.id ? 'selected' : ''}>${Utils.esc(n.title)}</option>`).join('')}
+                  ${notes.map(n => `<option value="${Utils.esc(n.id)}" ${(task ? task.note_id : prefillNoteId) === n.id ? 'selected' : ''}>${Utils.esc(n.title)}</option>`).join('')}
                 </select>
               </div>
               <div>
                 <label class="block text-[11px] font-medium text-zinc-500 mb-1">Récurrence</label>
-                <select id="tf-rec" class="${fieldClass}">
+                <select id="tf-rec" ${mdLock} class="${fieldClass}">
                   <option value="">Aucune</option>
                   <option value="daily" ${task?.recurrence === 'daily' ? 'selected' : ''}>Quotidienne</option>
                   <option value="weekly" ${task?.recurrence === 'weekly' ? 'selected' : ''}>Hebdomadaire</option>
@@ -3898,58 +4562,66 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
               </div>
             </div>
 
-            ${task ? `
+            ${canHaveSubtasks ? `
               <div class="pt-3 border-t border-zinc-200/80 dark:border-zinc-800 space-y-2.5">
                 <div class="text-[11px] font-semibold text-zinc-500 uppercase tracking-wider">Sous-tâches (1 niveau max)</div>
-                <div class="space-y-1.5">
-                  ${subtasks.map(s => `
-                    <div class="flex items-center justify-between gap-2">
-                      <label class="flex items-center gap-2 cursor-pointer text-zinc-700 dark:text-zinc-300">
-                        <input type="checkbox" ${s.status === 'done' ? 'checked' : ''} onchange="App.toggleTask('${s.id}'); App.openTaskModal('${task.id}')" class="rounded accent-zinc-900 dark:accent-zinc-100">
-                        <span class="${s.status === 'done' ? 'line-through text-zinc-400' : ''}">${Utils.esc(s.title)}</span>
-                      </label>
-                      <button type="button" onclick="DB.deleteTask('${s.id}'); App.openTaskModal('${task.id}'); App.renderAll();" class="p-0.5 text-zinc-400 hover:text-rose-600">${Icons.trash}</button>
-                    </div>
-                  `).join('') || '<p class="text-zinc-400">Aucune sous-tâche.</p>'}
-                </div>
+                <div id="subtask-list" class="space-y-1.5"></div>
                 <div class="flex gap-1.5">
                   <input id="new-subtask-input" type="text" placeholder="Ajouter une sous-tâche…" class="flex-1 px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 focus:outline-none">
-                  <button type="button" onclick="App.addSubtask('${task.id}')" class="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 hover:bg-zinc-50 font-medium">+</button>
+                  <button type="button" onclick="App.addSubtask('${Utils.escAttrJs(task.id)}')" class="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 hover:bg-zinc-50 font-medium">+</button>
                 </div>
               </div>
             ` : ''}
 
             <div class="flex items-center justify-between pt-3 border-t border-zinc-200/80 dark:border-zinc-800">
-              ${task ? `<button type="button" onclick="DB.deleteTask('${task.id}'); App.closeModal(); App.renderAll(); Utils.toast('Tâche supprimée','info');" class="px-3 py-1.5 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 font-medium transition-colors">Supprimer</button>` : '<span></span>'}
+              ${task ? `<button type="button" onclick="App.deleteTask('${Utils.escAttrJs(task.id)}')" class="px-3 py-1.5 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 font-medium transition-colors">Supprimer</button>` : '<span></span>'}
               <div class="flex gap-2">
                 <button type="button" onclick="App.closeModal()" class="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">Annuler</button>
                 <button type="submit" class="px-4 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 text-white font-medium">Enregistrer</button>
               </div>
             </div>
           </form>
-        `);
+        `, { kind: 'task' });
+
+        if (canHaveSubtasks) {
+          this.renderSubtaskList(task.id);
+          document.getElementById('new-subtask-input').addEventListener('keydown', (e) => {
+            // Entrée dans ce champ ajoutait la sous-tâche… et soumettait aussi le formulaire.
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              this.addSubtask(task.id);
+            }
+          });
+        }
 
         document.getElementById('task-edit-form').addEventListener('submit', (e) => {
           e.preventDefault();
+          const title = document.getElementById('tf-title').value.trim();
+          if (!title) {
+            Utils.toast('Le titre de la tâche est vide.', 'error');
+            return;
+          }
           const data = {
-            title: document.getElementById('tf-title').value.trim(),
-            details: document.getElementById('tf-details').value,
+            title,
             status: document.getElementById('tf-status').value,
             priority: parseInt(document.getElementById('tf-priority').value, 10),
             scheduled_date: document.getElementById('tf-sched').value || null,
             due_date: document.getElementById('tf-due').value || null,
-            folder_id: document.getElementById('tf-folder').value || null,
-            note_id: document.getElementById('tf-note').value || null,
-            recurrence: document.getElementById('tf-rec').value || null,
-            tags: document.getElementById('tf-tags').value.split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+            tags: [...new Set(document.getElementById('tf-tags').value.split(',')
+              .map(s => s.trim().replace(/^#+/, '').replace(/\s+/g, '-').toLowerCase()).filter(Boolean))]
           };
+          if (!isMd) {
+            Object.assign(data, {
+              details: document.getElementById('tf-details').value,
+              folder_id: document.getElementById('tf-folder').value || null,
+              note_id: document.getElementById('tf-note').value || null,
+              recurrence: document.getElementById('tf-rec').value || null
+            });
+          }
           if (task) {
-            DB.run(`
-              UPDATE tasks SET title=?, details=?, status=?, priority=?, scheduled_date=?, due_date=?, folder_id=?, note_id=?, recurrence=?, updated_at=? WHERE id=?
-            `, [data.title, data.details, data.status, data.priority, data.scheduled_date, data.due_date, data.folder_id, data.note_id, data.recurrence, Utils.nowIso(), task.id]);
-            DB.run('DELETE FROM task_tags WHERE task_id = ?', [task.id]);
-            data.tags.forEach(tg => DB.run('INSERT OR IGNORE INTO task_tags (task_id, tag) VALUES (?, ?)', [task.id, tg]));
-            Storage.scheduleSave();
+            // DB.updateTask gère completed_at, l'occurrence suivante d'une tâche
+            // récurrente et la réécriture des tâches Markdown.
+            DB.updateTask(task.id, data);
           } else {
             DB.createTask(data);
           }
@@ -3958,12 +4630,55 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         });
       },
 
+      /** Met à jour la seule liste des sous-tâches, sans perdre la saisie du formulaire. */
+      renderSubtaskList(parentId) {
+        const box = document.getElementById('subtask-list');
+        if (!box) return;
+        const subtasks = DB.all('SELECT * FROM tasks WHERE parent_task_id = ? ORDER BY created_at ASC', [parentId]);
+        box.innerHTML = subtasks.map(s => `
+          <div class="flex items-center justify-between gap-2">
+            <label class="flex items-center gap-2 cursor-pointer text-zinc-700 dark:text-zinc-300">
+              <input type="checkbox" ${s.status === 'done' ? 'checked' : ''} onchange="App.toggleSubtask('${Utils.escAttrJs(s.id)}', '${Utils.escAttrJs(parentId)}')" class="rounded accent-zinc-900 dark:accent-zinc-100">
+              <span class="${s.status === 'done' ? 'line-through text-zinc-400' : ''}">${Utils.esc(s.title)}</span>
+            </label>
+            <button type="button" onclick="App.deleteSubtask('${Utils.escAttrJs(s.id)}', '${Utils.escAttrJs(parentId)}')" class="p-0.5 text-zinc-400 hover:text-rose-600">${Icons.trash}</button>
+          </div>
+        `).join('') || '<p class="text-zinc-400">Aucune sous-tâche.</p>';
+      },
+
+      toggleSubtask(id, parentId) {
+        DB.toggleTaskDone(id);
+        this.renderSubtaskList(parentId);
+        this.renderAll();
+      },
+
+      deleteSubtask(id, parentId) {
+        DB.deleteTask(id);
+        this.renderSubtaskList(parentId);
+        this.renderAll();
+      },
+
+      deleteTask(id) {
+        this.flushEditor();
+        DB.deleteTask(id);
+        this.closeModal();
+        this.renderAll();
+        Utils.toast('Tâche supprimée', 'info');
+      },
+
       addSubtask(parentId) {
         const inp = document.getElementById('new-subtask-input');
         const val = inp?.value.trim();
         if (!val) return;
-        DB.createTask({ title: val, parent_task_id: parentId });
-        this.openTaskModal(parentId);
+        try {
+          DB.createTask({ title: val, parent_task_id: parentId });
+        } catch (err) {
+          Utils.toast(err.message, 'error');
+          return;
+        }
+        inp.value = '';
+        inp.focus();
+        this.renderSubtaskList(parentId);
         this.renderAll();
       },
 
@@ -4152,7 +4867,7 @@ respond @options 204`
               </div>
             </div>
           </form>
-        `, { wide: true });
+        `, { wide: true, kind: 'webdav' });
 
         const readFormConfig = () => ({
           folderUrl: document.getElementById('wd-url').value.trim(),
@@ -4307,7 +5022,7 @@ respond @options 204`
               <button onclick="App.closeModal()" class="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">Décider plus tard</button>
             </div>
           </div>
-        `, { wide: true });
+        `, { wide: true, kind: 'conflict' });
       },
 
       downloadConflictSide(side) {
@@ -4378,7 +5093,8 @@ respond @options 204`
          ======================================================================= */
       exportSqlite() {
         if (!DB.instance) return;
-        const data = DB.instance.export();
+        this.flushEditor();
+        const data = DB.exportBytes();
         Storage.downloadBlob(new Blob([data], { type: 'application/x-sqlite3' }), 'carnet.sqlite');
         Utils.toast('Fichier carnet.sqlite exporté', 'success');
       },
@@ -4393,7 +5109,7 @@ respond @options 204`
             suggestedName: 'carnet.sqlite',
             types: [{ description: 'Base SQLite', accept: { 'application/x-sqlite3': ['.sqlite', '.db'] } }]
           });
-          await Storage.writeToLinkedFile(DB.instance.export());
+          await Storage.writeToLinkedFile(DB.exportBytes());
           document.getElementById('btn-link-fs').textContent = `Lié : ${Storage.fileHandle.name}`;
           Utils.toast(`Synchronisé avec ${Storage.fileHandle.name}`, 'success');
         } catch (err) {
@@ -4409,6 +5125,30 @@ respond @options 204`
 
       exportIcs() {
         const tasks = DB.all("SELECT * FROM tasks WHERE due_date IS NOT NULL AND status NOT IN ('cancelled') ORDER BY due_date ASC");
+        // RFC 5545 : échappement de \ ; , et des retours à la ligne dans les textes,
+        // et repli des lignes à 75 octets (les titres longs ou accentués étaient
+        // rejetés ou tronqués par certains agendas).
+        const icsText = (v) => String(v ?? '').replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+        const encoder = new TextEncoder();
+        const fold = (line) => {
+          const out = [];
+          let current = '';
+          let bytes = 0;
+          for (const ch of line) {
+            const len = encoder.encode(ch).length;
+            const limit = out.length ? 74 : 75;
+            if (bytes + len > limit) {
+              out.push(current);
+              current = '';
+              bytes = 0;
+            }
+            current += ch;
+            bytes += len;
+          }
+          out.push(current);
+          return out.join('\r\n ');
+        };
+        const stamp = `${new Date().toISOString().replace(/[-:]/g, '').split('.')[0]}Z`;
         const lines = [
           'BEGIN:VCALENDAR',
           'VERSION:2.0',
@@ -4419,26 +5159,30 @@ respond @options 204`
           lines.push(
             'BEGIN:VTODO',
             `UID:${t.id}@carnet`,
-            `DTSTAMP:${new Date().toISOString().replace(/[-:]/g, '').split('.')[0]}Z`,
+            `DTSTAMP:${stamp}`,
             `DUE;VALUE=DATE:${dt}`,
-            `SUMMARY:${t.title.replace(/[\r\n]/g, ' ')}`,
+            `SUMMARY:${icsText(t.title)}`,
+            ...(t.details ? [`DESCRIPTION:${icsText(t.details)}`] : []),
+            `PRIORITY:${t.priority === 1 ? 1 : t.priority === 3 ? 9 : 5}`,
             `STATUS:${t.status === 'done' ? 'COMPLETED' : 'NEEDS-ACTION'}`,
             'END:VTODO'
           );
         });
         lines.push('END:VCALENDAR');
-        Storage.downloadBlob(new Blob([lines.join('\r\n')], { type: 'text/calendar;charset=utf-8' }), 'carnet-echeancier.ics');
+        Storage.downloadBlob(new Blob([lines.map(fold).join('\r\n') + '\r\n'], { type: 'text/calendar;charset=utf-8' }), 'carnet-echeancier.ics');
         Utils.toast('Échéancier exporté en .ics', 'success');
       }
     };
 
+    // Objets appelés par les attributs onclick. « Storage » n'est plus exposé :
+    // il masquait l'interface native window.Storage (localStorage/sessionStorage).
     window.App = App;
     window.DB = DB;
-    window.Storage = Storage;
     window.WebDAV = WebDAV;
     window.Utils = Utils;
     document.addEventListener('DOMContentLoaded', () => App.boot());
   })();
   </script>
 </body>
+</html>
 </html>
