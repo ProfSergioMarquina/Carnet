@@ -207,3 +207,55 @@ de nom : une installation existante retrouve ses données.
   repliées.
 - `window.Storage` (l'interface native du navigateur) était écrasé, et la
   balise `</html>` manquait.
+
+## Corrections de la deuxième relecture
+
+**Synchronisation WebDAV**
+
+- Sur une base de démonstration encore intacte, une saisie enregistrée au
+  début d'une synchro (ou par une sauvegarde manuelle) laissait la base
+  marquée « vierge » : la synchro la remplaçait par le fichier distant et la
+  saisie était perdue. Toute sauvegarde réelle retire maintenant ce marqueur ;
+  la synchro signale un conflit.
+- La fusion recréait toutes les tâches Markdown : nouveaux identifiants,
+  statuts « en cours », « en attente », « backlog » ou « annulée » remis à
+  « à faire », dates de création et d'achèvement remises à l'instant de la
+  fusion (statistiques faussées). Elles sont reprises de la version retenue de
+  chaque note.
+- Une sauvegarde manuelle enregistrait la saisie en attente sans programmer
+  son envoi WebDAV.
+
+**Hors ligne**
+
+- Le service worker clonait la réponse après l'avoir rendue à la page
+  (« Response body is already used ») : la copie hors ligne de la page n'était
+  jamais rafraîchie après l'installation.
+
+**Notes et modèles**
+
+- La fenêtre de 5 minutes des révisions glissait à chaque frappe : une longue
+  séance d'écriture ne laissait qu'une révision. Les tranches sont fixes.
+- Un titre ou un nom de dossier contenant `$$` ou `$&` était déformé par les
+  modèles (`Prix $$` devenait `Prix $`), et un titre contenant `{{date}}`
+  était lui-même remplacé.
+- Renommer, déplacer ou supprimer un dossier qui entre dans « Modèles » ou en
+  sort ne recalculait pas les tâches de ses notes avant leur modification
+  suivante.
+- Une note qui s'inclut elle-même (`![[…]]`), ou une inclusion A → B → A, se
+  répétait une fois dans son propre aperçu.
+- Le texte d'un lien (`[[Réunion #3]]`, `[voir #suite](…)`), d'une image ou
+  d'une propriété (`couleur: #f00`) créait des étiquettes absentes de la note.
+- Renommer une note réécrivait aussi les `[[liens]]` cités dans du code.
+
+**Interface**
+
+- Les tâches « Backlog » n'apparaissaient dans aucune colonne du tableau. La
+  colonne existe, et le statut ne déborde plus des cartes étroites.
+- Palette de commandes : « Rechercher… » et « Créer la note… » disparaissaient
+  quand une saisie trouvait beaucoup de résultats, et `%` ou `_` agissaient
+  comme jokers.
+- L'arbre des étiquettes comptait deux fois une note portant `projet/a` et
+  `projet/b` dans le nœud `projet`.
+- Avec une version de sql.js incluant FTS5, une recherche sans résultat ne
+  tentait pas la recherche par sous-chaîne (« seau » ne trouvait pas
+  « réseau »).

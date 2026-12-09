@@ -772,6 +772,12 @@
       },
 
       async saveBuffer(uint8Array, { skipAutoPush = false } = {}) {
+        // Toute sauvegarde réelle signifie que la base n'est plus la démo intacte,
+        // y compris celles faites sans envoi automatique (début de synchro,
+        // sauvegarde manuelle) : la saisie qu'elles enregistrent était sinon
+        // écrasée par la version distante à la synchro suivante. DB.init remet
+        // le drapeau après l'enregistrement initial de la démo.
+        this.setPristine(false);
         try {
           await this.putItem(this.KEY, uint8Array);
         } catch (err) {
@@ -793,7 +799,6 @@
         const time = new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
         App.updateStatus(`Enregistré · ${time}`, 'ok');
         if (!skipAutoPush) {
-          this.setPristine(false);
           WebDAV.markLocalDirty();
           WebDAV.scheduleAutoPush();
         }
@@ -883,8 +888,19 @@
           if (slug) links.add(slug);
         }
 
+        // Étiquettes : seulement là où le rendu en affiche, donc ni dans le bloc de
+        // propriétés (sa clé « tags: » est lue à part), ni dans le texte d'un
+        // [[lien]], d'un [lien](url) ou d'une image. Auparavant « [[Réunion #3]] »
+        // ou « couleur: #f00 » créaient une étiquette introuvable dans la note.
+        // Le jeton \u0000 (non blanc) reproduit le rendu : « [[A]]#b » n'étiquette pas.
+        const fmLines = this.parseFrontmatter(content).lines;
+        const tagSource = (fmLines ? content.split('\n').slice(fmLines).join('\n') : content)
+          .replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]+`/g, '')
+          .replace(/!\[[^\]]*\]\([^)\s]+(?:\s+"[^"]*")?\)/g, '\u0000')
+          .replace(/!?\[\[[^\]|]+(?:\|[^\]]+)?\]\]/g, '\u0000')
+          .replace(/\[[^\]]+\]\([^)\s]+(?:\s+"[^"]*")?\)/g, '\u0000');
         const tagRe = /(?:^|\s)#([a-zA-ZÀ-ÿ0-9_-]+(?:\/[a-zA-ZÀ-ÿ0-9_-]+)*)/g;
-        while ((m = tagRe.exec(withoutCode)) !== null) {
+        while ((m = tagRe.exec(tagSource)) !== null) {
           tags.add(m[1].toLowerCase());
         }
 
@@ -1063,6 +1079,8 @@
        *  - lineOffset : décalage des numéros de ligne (citations, encadrés) ;
        *  - embedded : contenu inclus depuis une autre note (cases non cliquables) ;
        *  - depth / embedStack : protection des inclusions ![[…]] (profondeur, cycles).
+       *    embedStack doit contenir la note affichée : sinon une note qui s'inclut
+       *    elle-même (ou A → B → A) se répétait une fois dans son propre aperçu.
        */
       render(content, existingSlugsSet = new Set(), opts = {}) {
         const { lineOffset = 0, embedded = false, depth = 0, embedStack = [], inQuote = false } = opts;
@@ -1813,8 +1831,32 @@
       renameFolder(id, newName) {
         const clean = newName.trim();
         if (!clean) throw new Error('Le nom du dossier est vide.');
+        const wasTemplate = this.isTemplateFolderOn(this.instance, id);
         this.withFolderNameCheck(() => this.run('UPDATE folders SET name = ?, updated_at = ? WHERE id = ?', [clean, Utils.nowIso(), id]));
+        if (this.isTemplateFolderOn(this.instance, id) !== wasTemplate) this.resyncNotesMetadata(this.notesInSubtree(id));
         Storage.scheduleSave();
+      },
+
+      /** Identifiants des notes rangées dans un dossier ou l'un de ses sous-dossiers. */
+      notesInSubtree(folderId) {
+        const ids = this.folderSubtree(folderId).map(r => r.id);
+        if (!ids.length) return [];
+        return this.all(`SELECT id FROM notes WHERE folder_id IN (${ids.map(() => '?').join(',')})`, ids).map(r => r.id);
+      },
+
+      /**
+       * Le statut « modèle » d'une note dépend du nom de son dossier racine. Après
+       * un renommage, un déplacement ou une suppression de dossier qui le change,
+       * les tâches Markdown des notes concernées sont recalculées : auparavant les
+       * cases d'un dossier devenu « Modèles » restaient des tâches (et celles d'un
+       * dossier qui ne l'était plus n'en devenaient pas) jusqu'à la modification
+       * suivante de chaque note.
+       */
+      resyncNotesMetadata(noteIds) {
+        noteIds.forEach(nid => {
+          const n = this.get('SELECT id, content, folder_id FROM notes WHERE id = ?', [nid]);
+          if (n) this.syncNoteMetadataOn(this.instance, n.id, n.content, n.folder_id);
+        });
       },
 
       withFolderNameCheck(fn) {
@@ -1839,7 +1881,11 @@
           SELECT id FROM tree
         `, [id]);
         sub.forEach(r => this.recordTombstone('folder', r.id));
+        // Notes d'un dossier de modèles supprimé : elles passent dans la boîte de
+        // réception et leurs cases à cocher redeviennent des tâches.
+        const formerTemplates = this.isTemplateFolderOn(this.instance, id) ? this.notesInSubtree(id) : [];
         this.run('DELETE FROM folders WHERE id = ?', [id]);
+        this.resyncNotesMetadata(formerTemplates);
         Storage.scheduleSave();
       },
 
@@ -1892,10 +1938,14 @@
         if (saveRevision && nextContent !== current.content) {
           // Une révision par tranche de 5 min d'édition : auparavant chaque pause
           // de frappe (450 ms) créait une révision, et les 15 conservées ne
-          // couvraient que les dernières secondes de saisie.
+          // couvraient que les dernières secondes de saisie. Les tranches sont
+          // fixes (alignées sur l'horloge) : mesurée depuis la dernière écriture,
+          // la fenêtre glissait à chaque frappe et une longue séance d'écriture
+          // ne laissait qu'une seule révision, sans état intermédiaire.
           const last = this.get('SELECT id, saved_at FROM revisions WHERE note_id = ? ORDER BY id DESC LIMIT 1', [id]);
           const lastMs = last ? Date.parse(last.saved_at) : NaN;
-          if (last && Number.isFinite(lastMs) && Date.now() - lastMs < this.REVISION_WINDOW_MS) {
+          const slot = (ms) => Math.floor(ms / this.REVISION_WINDOW_MS);
+          if (last && Number.isFinite(lastMs) && slot(lastMs) === slot(Date.parse(now))) {
             this.run('UPDATE revisions SET content = ?, saved_at = ? WHERE id = ?', [nextContent, now, last.id]);
           } else {
             this.run('INSERT INTO revisions (note_id, content, saved_at) VALUES (?, ?, ?)', [id, nextContent, now]);
@@ -1929,8 +1979,10 @@
         this.run('UPDATE notes SET slug = ? WHERE id = ?', [desired, id]);
         const now = Utils.nowIso();
         sources.forEach(src => {
-          const rewritten = src.content.replace(/\[\[([^\]|]+)(\|[^\]]+)?\]\]/g, (whole, target, alias) =>
-            Utils.slugify(target.trim()) === oldSlug ? `[[${note.title}${alias || ''}]]` : whole);
+          // Le code (blocs ``` et `code` en ligne) n'est pas réécrit : un [[lien]]
+          // qui y est cité est du texte littéral, ignoré aussi à l'extraction des liens.
+          const rewritten = src.content.replace(/(```[\s\S]*?```|`[^`\n]+`)|\[\[([^\]|]+)(\|[^\]]+)?\]\]/g, (whole, code, target, alias) =>
+            !code && Utils.slugify(target.trim()) === oldSlug ? `[[${note.title}${alias || ''}]]` : whole);
           if (rewritten !== src.content) {
             this.run('UPDATE notes SET content = ?, updated_at = ? WHERE id = ?', [rewritten, now, src.id]);
             this.syncNoteMetadataOn(this.instance, src.id, rewritten, src.folder_id);
@@ -2054,10 +2106,13 @@
 
         const now = Utils.nowIso();
         if ((folder.parent_id || null) !== (newParentId || null)) {
+          const wasTemplate = this.isTemplateFolderOn(this.instance, id);
           this.run('UPDATE folders SET parent_id = ?, depth = ?, updated_at = ? WHERE id = ?', [newParentId || null, newDepth, now, id]);
           subtree.filter(r => r.rel > 0).forEach(r => {
             this.run('UPDATE folders SET depth = ?, updated_at = ? WHERE id = ?', [newDepth + r.rel, now, r.id]);
           });
+          // Entré dans « Modèles » ou sorti : statut modèle de ses notes changé.
+          if (this.isTemplateFolderOn(this.instance, id) !== wasTemplate) this.resyncNotesMetadata(this.notesInSubtree(id));
         }
         // Renumérotation des frères (sort_order) pour placer le dossier à l'index voulu.
         const siblings = this.all(
@@ -2354,7 +2409,7 @@
             if (safeQ) {
               // Le contenu des notes est du texte brut : l'extrait est échappé
               // et seuls les marqueurs de surlignage deviennent du HTML.
-              return this.all(`
+              const hits = this.all(`
                 SELECT n.id, n.title, n.slug, n.updated_at, n.folder_id, n.pinned, n.archived,
                        snippet(notes_fts, 1, char(1), char(2), '…', 14) AS excerpt
                 FROM notes_fts
@@ -2368,6 +2423,10 @@
                   .replace(/\u0001/g, '<mark class="bg-amber-200/70 dark:bg-amber-500/30 text-inherit rounded px-0.5">')
                   .replace(/\u0002/g, '</mark>')
               }));
+              // FTS5 ne trouve que des débuts de mots : sans résultat, la recherche
+              // de sous-chaîne (LIKE) est tentée, comme sans FTS5 (« seau » trouve
+              // « réseau »). Auparavant la recherche répondait « aucun résultat ».
+              if (hits.length) return hits;
             }
           } catch { /* repli LIKE */ }
         }
@@ -2658,7 +2717,7 @@
             validNoteIds.add(n.id);
           });
 
-          // 4. Fusion des tâches manuelles (les tâches Markdown seront recréées proprement à l'étape 7)
+          // 4. Fusion des tâches manuelles (les tâches Markdown suivent leur note : étapes 6 bis et 7)
           const locTasks = new Map(this.allOn(loc, "SELECT * FROM tasks WHERE source = 'manual'").map(t => [t.id, t]));
           const remTasks = new Map(this.allOn(rem, "SELECT * FROM tasks WHERE source = 'manual'").map(t => [t.id, t]));
           const locTaskTags = new Map();
@@ -2760,6 +2819,24 @@
             if (t.deleted_at >= cutoff) {
               this.runOn(merged, 'INSERT OR REPLACE INTO sync_tombstones (entity_type, entity_id, deleted_at) VALUES (?, ?, ?)', [t.entity_type, t.entity_id, t.deleted_at]);
             }
+          });
+
+          // 6 bis. Tâches Markdown de la version retenue de chaque note : l'étape 7
+          // les retrouve par leur titre et conserve ainsi leur identifiant, leur
+          // statut « riche » (en cours, en attente, annulée…) et leurs dates de
+          // création et d'achèvement. Auparavant toutes étaient recréées à chaque
+          // fusion (statuts remis à « à faire », statistiques faussées). Les copies
+          // de conflit, nouvelles notes, reçoivent des tâches neuves.
+          notesToInsert.forEach(n => {
+            const source = n === locNotes.get(n.id) ? loc : n === remNotes.get(n.id) ? rem : null;
+            if (!source) return;
+            this.allOn(source, "SELECT * FROM tasks WHERE note_id = ? AND source = 'markdown' AND parent_task_id IS NULL", [n.id]).forEach(t => {
+              // Ligne transitoire, réécrite à l'étape 7 (dossier, étiquettes, position).
+              this.runOn(merged, `
+                INSERT OR IGNORE INTO tasks (id, note_id, title, status, priority, scheduled_date, due_date, position, source, completed_at, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'markdown', ?, ?, ?)
+              `, [t.id, n.id, t.title, t.status, t.priority, t.scheduled_date, t.due_date, t.position || 0, t.completed_at, t.created_at, t.updated_at]);
+            });
           });
 
           // 7. Reconstruction complète des métadonnées Markdown (liens, tags, tâches Markdown)
@@ -5002,18 +5079,15 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
       /** Étiquettes en arbre (projet/alpha sous projet), avec compte des notes de la branche. */
       renderTagTree() {
         const rows = DB.all(`
-          SELECT nt.tag, COUNT(*) AS cnt FROM note_tags nt JOIN notes n ON n.id = nt.note_id
-          WHERE n.archived = 0 GROUP BY nt.tag ORDER BY nt.tag
+          SELECT nt.tag, nt.note_id FROM note_tags nt JOIN notes n ON n.id = nt.note_id
+          WHERE n.archived = 0 ORDER BY nt.tag
         `);
-        const branchCounts = new Map(DB.all(`
-          SELECT p.tag AS tag, COUNT(DISTINCT nt.note_id) AS cnt
-          FROM (SELECT DISTINCT tag FROM note_tags) p
-          JOIN note_tags nt ON nt.tag = p.tag OR substr(nt.tag, 1, length(p.tag) + 1) = p.tag || '/'
-          JOIN notes n ON n.id = nt.note_id AND n.archived = 0
-          GROUP BY p.tag
-        `).map(r => [r.tag, r.cnt]));
         // Arbre : chaque segment intermédiaire devient un nœud, même s'il n'est pas utilisé seul.
+        // Chaque nœud compte des notes distinctes : un segment jamais employé seul
+        // (« projet » pour projet/a et projet/b) additionnait auparavant ses
+        // branches et comptait deux fois une note portant les deux étiquettes.
         const root = { children: new Map() };
+        const notesByPath = new Map();
         rows.forEach(r => {
           let node = root;
           let path = '';
@@ -5021,9 +5095,11 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
             path = path ? `${path}/${seg}` : seg;
             if (!node.children.has(seg)) node.children.set(seg, { path, seg, children: new Map() });
             node = node.children.get(seg);
+            if (!notesByPath.has(path)) notesByPath.set(path, new Set());
+            notesByPath.get(path).add(r.note_id);
           });
         });
-        const countOf = (node) => branchCounts.get(node.path) ?? [...node.children.values()].reduce((n, c) => n + countOf(c), 0);
+        const countOf = (node) => notesByPath.get(node.path)?.size || 0;
         const activeTag = this.state.view === 'notes_list' && this.state.listFilter?.type === 'tag' ? this.state.listFilter.value : null;
         const renderNodes = (nodes, level) => [...nodes.values()]
           .sort((a, b) => countOf(b) - countOf(a) || a.seg.localeCompare(b.seg))
@@ -5467,7 +5543,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
                 <textarea id="note-content-input" class="w-full h-full min-h-[340px] p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 font-mono text-[12.5px] leading-relaxed text-zinc-800 dark:text-zinc-200 resize-none focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-600 shadow-[0_1px_2px_rgba(0,0,0,0.02)]" placeholder="Rédigez en Markdown… [[ pour lier une note, # pour une étiquette, - [ ] Tâche @AAAA-MM-JJ !1 ; collez une image pour l'insérer">${Utils.esc(note.content)}</textarea>
               ` : ''}
               ${this.state.editorMode !== 'edit' ? `
-                <div id="note-preview-pane" class="md-preview h-full overflow-y-auto p-6 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 text-[14px] shadow-[0_1px_2px_rgba(0,0,0,0.02)]">${Markdown.render(note.content, slugs)}</div>
+                <div id="note-preview-pane" class="md-preview h-full overflow-y-auto p-6 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 text-[14px] shadow-[0_1px_2px_rgba(0,0,0,0.02)]">${Markdown.render(note.content, slugs, { embedStack: [note.id] })}</div>
               ` : ''}
             </div>
           </div>
@@ -5491,7 +5567,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           clearTimeout(previewTimer);
           previewTimer = setTimeout(() => {
             const preview = document.getElementById('note-preview-pane');
-            if (preview) preview.innerHTML = Markdown.render(newContent, slugs);
+            if (preview) preview.innerHTML = Markdown.render(newContent, slugs, { embedStack: [note.id] });
           }, 120);
           const wc = document.getElementById('note-word-count');
           if (wc) wc.textContent = `${newContent.trim().split(/\s+/).filter(Boolean).length} mots`;
@@ -5526,7 +5602,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
               const contentEl = document.getElementById('note-content-input');
               slugs.clear();
               DB.knownSlugs().forEach(x => slugs.add(x));
-              if (preview) preview.innerHTML = Markdown.render(contentEl ? contentEl.value : note.content, slugs);
+              if (preview) preview.innerHTML = Markdown.render(contentEl ? contentEl.value : note.content, slugs, { embedStack: [note.id] });
             }
           }
         });
@@ -5666,14 +5742,21 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         const d = Utils.parseDay(date);
         const long = d.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
         const time = new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
-        return String(text)
-          .replace(/\{\{\s*titre\s*\}\}/gi, title)
-          .replace(/\{\{\s*date_longue\s*\}\}/gi, long)
-          .replace(/\{\{\s*date\s*\}\}/gi, date)
-          .replace(/\{\{\s*veille\s*\}\}/gi, Utils.shiftDay(date, -1))
-          .replace(/\{\{\s*lendemain\s*\}\}/gi, Utils.shiftDay(date, 1))
-          .replace(/\{\{\s*heure\s*\}\}/gi, time)
-          .replace(/\{\{\s*dossier\s*\}\}/gi, folderName);
+        const vars = {
+          titre: title,
+          date_longue: long,
+          date,
+          veille: Utils.shiftDay(date, -1),
+          lendemain: Utils.shiftDay(date, 1),
+          heure: time,
+          dossier: folderName
+        };
+        // Un seul passage, avec une fonction de remplacement : un titre contenant
+        // « $& » ou « $$ » était interprété comme motif de remplacement (« Prix $$ »
+        // devenait « Prix $ »), et un titre contenant « {{date}} » était lui-même
+        // substitué par les remplacements suivants.
+        return String(text).replace(/\{\{\s*(titre|date_longue|date|veille|lendemain|heure|dossier)\s*\}\}/gi,
+          (_, key) => String(vars[key.toLowerCase()] ?? ''));
       },
 
       ensureRootFolder(name) {
@@ -5872,11 +5955,15 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           </div>
         `;
 
+        // « Backlog » est un statut proposé par la modale : sans colonne, ces
+        // tâches disparaissaient du tableau. Placée en dernier, elle passe à la
+        // ligne sans rétrécir les quatre colonnes principales.
         const boardCols = [
           { id: 'todo', label: 'À faire' },
           { id: 'in_progress', label: 'En cours' },
           { id: 'waiting', label: 'En attente' },
-          { id: 'done', label: 'Terminé' }
+          { id: 'done', label: 'Terminé' },
+          { id: 'backlog', label: 'Backlog' }
         ];
 
         const bulkBar = selMode ? `
@@ -5979,7 +6066,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
                         ${colTasks.map(t => `
                           <div draggable="true" data-board-task="${Utils.esc(t.id)}" class="p-3 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 text-xs space-y-2.5 shadow-[0_1px_2px_rgba(0,0,0,0.02)] cursor-grab">
                             <button onclick="App.openTaskModal('${Utils.escAttrJs(t.id)}')" class="text-left font-medium text-zinc-900 dark:text-zinc-100 hover:underline block leading-snug">${Utils.esc(t.title)}</button>
-                            <div class="flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+                            <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
                               <span class="flex items-center gap-1.5">${Utils.priorityBadge(t.priority)} ${t.due_date ? '<span class="tabular-nums">' + Utils.formatDateShort(t.due_date) + '</span>' : ''}</span>
                               <select onchange="App.changeTaskStatus('${Utils.escAttrJs(t.id)}', this.value)" class="bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded px-1.5 py-0.5 text-[10px] text-zinc-700 dark:text-zinc-300 focus:outline-none">
                                 ${boardCols.map(c => `<option value="${Utils.esc(c.id)}" ${t.status === c.id ? 'selected' : ''}>${c.label}</option>`).join('')}
@@ -7917,8 +8004,9 @@ respond @options 204`
         const saved = DB.all('SELECT id, name, query FROM saved_searches ORDER BY name')
           .map(r => ({ label: `Recherche : ${r.name}`, hint: 'Enregistrée', action: () => this.runSearch(r.query) }));
 
+        // « % » et « _ » saisis sont cherchés tels quels (jokers LIKE échappés).
         const notes = (q
-          ? DB.all("SELECT id, title, archived FROM notes WHERE title LIKE ? ORDER BY archived ASC, updated_at DESC LIMIT 30", ['%' + raw + '%'])
+          ? DB.all("SELECT id, title, archived FROM notes WHERE title LIKE ? ESCAPE '\\' ORDER BY archived ASC, updated_at DESC LIMIT 30", ['%' + raw.replace(/[\\%_]/g, '\\$&') + '%'])
           : DB.all('SELECT id, title, archived FROM notes WHERE archived = 0 ORDER BY updated_at DESC LIMIT 30'))
           .map(n => ({ label: n.title, hint: n.archived ? 'Note archivée' : 'Note', action: () => this.openNote(n.id) }));
 
@@ -7926,6 +8014,9 @@ respond @options 204`
           ? [...notes, ...commands.filter(i => fold(i.label).includes(q)), ...saved.filter(i => fold(i.label).includes(q)), ...folders.filter(i => fold(i.label).includes(q))]
           : [...notes.slice(0, 6), ...commands];
         if (q) {
+          // Place réservée aux deux actions finales : la troncature à 40 éléments
+          // les faisait disparaître dès qu'une saisie courante trouvait beaucoup de notes.
+          items = items.slice(0, 38);
           items.push({ label: `Rechercher « ${raw} » dans les notes`, hint: 'Recherche', action: () => this.runSearch(raw) });
           items.push({ label: `Créer la note « ${raw} »`, hint: 'Nouveau', action: () => this.openOrCreateWikiLink(raw) });
         }
@@ -8071,7 +8162,8 @@ respond @options 204`
       async createBackupNow() {
         if (!DB.instance) return;
         this.flushEditor();
-        await Storage.flushSave({ skipAutoPush: true });
+        // Sauvegarde ordinaire : la saisie enregistrée ici doit aussi partir sur WebDAV.
+        await Storage.flushSave();
         await Backups.create(DB.exportBytes(), 'Manuelle');
         Utils.toast('Sauvegarde créée', 'success');
         this.renderBackupList();

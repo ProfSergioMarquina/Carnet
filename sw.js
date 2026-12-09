@@ -30,6 +30,14 @@ const SHELL = [
 
 const SHELL_URLS = new Set(SHELL.map(p => new URL(p, self.registration.scope).href));
 
+// La copie doit être faite tout de suite : une fois la réponse rendue à la page,
+// son corps peut déjà être lu et clone() lèverait « body already used ».
+function cacheCopy(key, res) {
+  if (!res.ok) return;
+  const copy = res.clone();
+  caches.open(CACHE).then(c => c.put(key, copy)).catch(() => {});
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
 });
@@ -54,7 +62,7 @@ self.addEventListener('fetch', (event) => {
     // Page : réseau d'abord (mises à jour immédiates), cache hors ligne.
     event.respondWith(
       fetch(req).then(res => {
-        if (res.ok) caches.open(CACHE).then(c => c.put(url.href, res.clone()));
+        cacheCopy(url.href, res);
         return res;
       }).catch(() => caches.match(url.href).then(r => r || caches.match(new URL('./index.html', self.registration.scope).href)))
     );
@@ -62,7 +70,7 @@ self.addEventListener('fetch', (event) => {
     // Ressources : cache d'abord, rafraîchies en arrière-plan.
     event.respondWith(caches.match(url.href).then(cached => {
       const network = fetch(req).then(res => {
-        if (res.ok) caches.open(CACHE).then(c => c.put(url.href, res.clone()));
+        cacheCopy(url.href, res);
         return res;
       });
       if (cached) {
