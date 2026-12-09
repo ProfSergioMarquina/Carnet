@@ -11,14 +11,42 @@ fonctionne entièrement dans le navigateur, en un seul fichier (`index.html`) :
 
 ## Utilisation
 
-Ouvrir `index.html` dans un navigateur récent, ou le déposer sur un serveur
-web ou WebDAV. Une connexion est nécessaire au premier chargement (Tailwind,
-sql.js et les polices sont chargés depuis des CDN).
+Ouvrir `index.html` dans un navigateur récent (double-clic, `file://`), ou
+déposer le fichier **avec le dossier `vendor/`** sur un serveur web ou WebDAV.
+L'application ne fait aucune requête vers Internet : seule la synchronisation
+WebDAV, si vous la configurez, contacte votre serveur.
 
 Pour la synchronisation, le serveur WebDAV doit autoriser le CORS
 (`GET, HEAD, PUT, PROPFIND, OPTIONS`) et exposer `ETag` et `Last-Modified` ;
 des exemples Nginx, Apache et Caddy se trouvent dans la fenêtre des paramètres
 WebDAV.
+
+## Bibliothèques embarquées
+
+Tout est dans `vendor/` et versionné dans le dépôt, aucune installation n'est
+nécessaire pour utiliser l'application :
+
+| Dossier | Contenu | Licence |
+| --- | --- | --- |
+| `vendor/sql.js/` | sql.js 1.10.3 (`sql-wasm.js`) et son binaire WebAssembly encodé en base64 dans `sql-wasm-binary.js` | MIT |
+| `vendor/tailwind/` | CSS Tailwind 3.4.19 précompilé (uniquement les classes utilisées) | MIT |
+| `vendor/fonts/` | Inter (400–700) et JetBrains Mono (400–500), sous-ensembles latin et latin étendu, en woff2 | SIL OFL 1.1 |
+
+Le binaire WebAssembly est inclus dans un script plutôt que dans un fichier
+`.wasm`, car les navigateurs refusent de charger un `.wasm` par `fetch()`
+depuis `file://`.
+
+Pour régénérer `vendor/` (mise à jour d'une bibliothèque, ou **après avoir
+ajouté une classe Tailwind** dans `index.html`) :
+
+```bash
+npm install
+npm run build        # vendor (sql.js + polices) puis CSS Tailwind
+npm run build:css    # CSS Tailwind seul
+```
+
+La configuration Tailwind est dans `tailwind.config.js`, le script de copie
+dans `scripts/vendor.mjs`.
 
 Les clés de stockage internes (`pkm_…`) ont été conservées lors du changement
 de nom : une installation existante retrouve ses données.

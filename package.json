@@ -1,0 +1,17 @@
+{
+  "name": "carnet",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Carnet — notes, tâches et synchronisation WebDAV dans le navigateur (SQLite / sql.js).",
+  "scripts": {
+    "vendor": "node scripts/vendor.mjs",
+    "build:css": "tailwindcss -c tailwind.config.js -i src/tailwind.css -o vendor/tailwind/tailwind.css --minify",
+    "build": "npm run vendor && npm run build:css"
+  },
+  "devDependencies": {
+    "@fontsource/inter": "5.3.1",
+    "@fontsource/jetbrains-mono": "5.3.1",
+    "sql.js": "1.10.3",
+    "tailwindcss": "3.4.19"
+  }
+}
