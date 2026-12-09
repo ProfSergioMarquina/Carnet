@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>PKM SQLite — Espace de Connaissances & Synchro WebDAV</title>
+  <title>Carnet — Notes, tâches & synchro WebDAV</title>
   <!-- Polices Inter & JetBrains Mono -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -120,8 +120,8 @@
       <div class="p-3 border-b border-zinc-200/80 dark:border-zinc-800 space-y-2.5 shrink-0">
         <div class="flex items-center justify-between gap-2">
           <button onclick="App.navigate('dashboard')" class="flex items-center gap-2.5 font-semibold text-[13px] tracking-tight text-zinc-900 dark:text-zinc-100 hover:opacity-80 transition-opacity">
-            <span class="w-6 h-6 rounded-md bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 flex items-center justify-center text-[11px] font-bold tracking-tight shadow-sm">PK</span>
-            <span>PKM SQLite</span>
+            <span class="w-6 h-6 rounded-md bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 flex items-center justify-center text-[11px] font-bold tracking-tight shadow-sm">Ca</span>
+            <span>Carnet</span>
           </button>
           <div class="flex items-center gap-1">
             <button onclick="App.openCommandPalette()" title="Palette de commandes (Ctrl+K)" class="px-1.5 py-1 text-[11px] rounded-md bg-white dark:bg-zinc-800 border border-zinc-200/90 dark:border-zinc-700 text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:border-zinc-300 font-mono transition-colors shadow-[0_1px_1px_rgba(0,0,0,0.02)]">⌘K</button>
@@ -1380,7 +1380,7 @@
       },
 
       /**
-       * Fusion intelligente LWW (Last-Write-Wins) entre deux bases SQLite PKM :
+       * Fusion intelligente LWW (Last-Write-Wins) entre deux bases SQLite Carnet :
        * - Respecte les suppressions via sync_tombstones
        * - Crée une copie de conflit si une même note a été modifiée sur les deux machines
        *   depuis la dernière synchro afin de ne jamais perdre une ligne de texte
@@ -1651,7 +1651,7 @@
       seedDemoData() {
         const fTravail = this.createFolder('Travail', null);
         const fWeb = this.createFolder('Projets Web', fTravail);
-        const fPkm = this.createFolder('PKM SQLite', fWeb);
+        const fPkm = this.createFolder('Carnet', fWeb);
         const fSpec = this.createFolder('Spec Persistance', fPkm);
         const fAdmin = this.createFolder('Administration', fTravail);
 
@@ -1666,10 +1666,10 @@
         const dIn12 = Utils.todayStr(12);
 
         const nArch = this.createNote({
-          title: 'Architecture PKM SQLite',
+          title: 'Architecture Carnet',
           folder_id: fPkm,
           pinned: 1,
-          content: `# Architecture PKM SQLite
+          content: `# Architecture Carnet
 
 Cette base locale fonctionne hors ligne grâce à **sql.js** (SQLite compilé en WebAssembly) et se synchronise entre plusieurs machines via **WebDAV**.
 
@@ -1701,7 +1701,7 @@ La sauvegarde et la synchronisation multi-machines reposent sur quatre niveaux c
 | Fusion intelligente SQLite | Résolution de conflits sans perte (LWW + copies de conflit) |
 | Export .sqlite | Portabilité et archivage hors ligne |
 
-Voir également [[Architecture PKM SQLite]] pour le schéma global. #dev/sqlite #webdav #local-first
+Voir également [[Architecture Carnet]] pour le schéma global. #dev/sqlite #webdav #local-first
 
 - [ ] Tester la synchronisation croisée sur une deuxième machine @${dToday} !1 #webdav`
         });
@@ -1834,7 +1834,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
       defaultConfig() {
         return {
           folderUrl: '',
-          fileName: 'mon-pkm.sqlite',
+          fileName: 'carnet.sqlite',
           username: '',
           password: '',
           rememberPassword: false,
@@ -1868,7 +1868,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           ...this.defaultConfig(),
           ...next,
           folderUrl: String(next.folderUrl || '').trim().replace(/\/+$/, ''),
-          fileName: String(next.fileName || 'mon-pkm.sqlite').trim().replace(/^\/+/, '') || 'mon-pkm.sqlite'
+          fileName: String(next.fileName || 'carnet.sqlite').trim().replace(/^\/+/, '') || 'carnet.sqlite'
         };
         this.config = clean;
 
@@ -1948,7 +1948,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
 
       getFileUrl(cfg = this.config) {
         const base = String(cfg.folderUrl || '').trim().replace(/\/+$/, '');
-        const rel = String(cfg.fileName || 'mon-pkm.sqlite')
+        const rel = String(cfg.fileName || 'carnet.sqlite')
           .trim()
           .replace(/^\/+/, '')
           .split('/')
@@ -2903,7 +2903,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
             const n = DB.get('SELECT title FROM notes WHERE id = ?', [this.state.activeNoteId]);
             topTitle.textContent = n ? n.title : 'Note';
           } else {
-            topTitle.textContent = titles[this.state.view] || 'PKM';
+            topTitle.textContent = titles[this.state.view] || 'Carnet';
           }
         }
 
@@ -4034,12 +4034,12 @@ respond @options 204`
             <div class="space-y-3">
               <div>
                 <label class="block text-[11px] font-medium text-zinc-500 mb-1">URL du dossier WebDAV (HTTPS recommandé)</label>
-                <input id="wd-url" type="url" value="${Utils.esc(cfg.folderUrl)}" placeholder="https://cloud.exemple.fr/remote.php/dav/files/moi/PKM" class="${fieldClass} font-mono text-[11.5px]">
+                <input id="wd-url" type="url" value="${Utils.esc(cfg.folderUrl)}" placeholder="https://cloud.exemple.fr/remote.php/dav/files/moi/Carnet" class="${fieldClass} font-mono text-[11.5px]">
               </div>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label class="block text-[11px] font-medium text-zinc-500 mb-1">Nom du fichier distant</label>
-                  <input id="wd-file" type="text" value="${Utils.esc(cfg.fileName)}" placeholder="mon-pkm.sqlite" class="${fieldClass} font-mono text-[11.5px]">
+                  <input id="wd-file" type="text" value="${Utils.esc(cfg.fileName)}" placeholder="carnet.sqlite" class="${fieldClass} font-mono text-[11.5px]">
                 </div>
                 <div>
                   <label class="block text-[11px] font-medium text-zinc-500 mb-1">Nom de cette machine</label>
@@ -4156,7 +4156,7 @@ respond @options 204`
 
         const readFormConfig = () => ({
           folderUrl: document.getElementById('wd-url').value.trim(),
-          fileName: document.getElementById('wd-file').value.trim() || 'mon-pkm.sqlite',
+          fileName: document.getElementById('wd-file').value.trim() || 'carnet.sqlite',
           deviceName: document.getElementById('wd-device').value.trim() || 'Poste-Local',
           username: document.getElementById('wd-user').value.trim(),
           password: document.getElementById('wd-pass').value,
@@ -4314,7 +4314,7 @@ respond @options 204`
         const c = WebDAV.pendingConflict;
         if (!c) return;
         const bytes = side === 'remote' ? c.remoteBytes : c.localBytes;
-        const name = side === 'remote' ? 'pkm-conflit-distant.sqlite' : 'pkm-conflit-local.sqlite';
+        const name = side === 'remote' ? 'carnet-conflit-distant.sqlite' : 'carnet-conflit-local.sqlite';
         Storage.downloadBlob(new Blob([bytes], { type: 'application/x-sqlite3' }), name);
       },
 
@@ -4379,8 +4379,8 @@ respond @options 204`
       exportSqlite() {
         if (!DB.instance) return;
         const data = DB.instance.export();
-        Storage.downloadBlob(new Blob([data], { type: 'application/x-sqlite3' }), 'mon-pkm.sqlite');
-        Utils.toast('Fichier mon-pkm.sqlite exporté', 'success');
+        Storage.downloadBlob(new Blob([data], { type: 'application/x-sqlite3' }), 'carnet.sqlite');
+        Utils.toast('Fichier carnet.sqlite exporté', 'success');
       },
 
       async linkLocalSqliteFile() {
@@ -4390,7 +4390,7 @@ respond @options 204`
         }
         try {
           Storage.fileHandle = await window.showSaveFilePicker({
-            suggestedName: 'mon-pkm.sqlite',
+            suggestedName: 'carnet.sqlite',
             types: [{ description: 'Base SQLite', accept: { 'application/x-sqlite3': ['.sqlite', '.db'] } }]
           });
           await Storage.writeToLinkedFile(DB.instance.export());
@@ -4412,13 +4412,13 @@ respond @options 204`
         const lines = [
           'BEGIN:VCALENDAR',
           'VERSION:2.0',
-          'PRODID:-//PKM SQLite Local//FR'
+          'PRODID:-//Carnet//FR'
         ];
         tasks.forEach(t => {
           const dt = t.due_date.slice(0, 10).replace(/-/g, '');
           lines.push(
             'BEGIN:VTODO',
-            `UID:${t.id}@pkm-sqlite`,
+            `UID:${t.id}@carnet`,
             `DTSTAMP:${new Date().toISOString().replace(/[-:]/g, '').split('.')[0]}Z`,
             `DUE;VALUE=DATE:${dt}`,
             `SUMMARY:${t.title.replace(/[\r\n]/g, ' ')}`,
@@ -4427,7 +4427,7 @@ respond @options 204`
           );
         });
         lines.push('END:VCALENDAR');
-        Storage.downloadBlob(new Blob([lines.join('\r\n')], { type: 'text/calendar;charset=utf-8' }), 'pkm-echeancier.ics');
+        Storage.downloadBlob(new Blob([lines.join('\r\n')], { type: 'text/calendar;charset=utf-8' }), 'carnet-echeancier.ics');
         Utils.toast('Échéancier exporté en .ics', 'success');
       }
     };
