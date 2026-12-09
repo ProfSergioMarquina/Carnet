@@ -27,6 +27,8 @@ Trois façons d'utiliser Carnet, selon l'endroit où vous voulez garder vos note
 3. **Navigateur seul** : ouvrir `index.html` sans rien faire d'autre. Les
    notes restent dans le stockage interne du navigateur, comme auparavant.
 
+Au premier lancement, Carnet part d'une base vide.
+
 Carnet peut aussi être déposé sur un serveur web ou WebDAV : `index.html`
 **avec les dossiers `vendor/` et `icons/`** (et `manifest.webmanifest`,
 `sw.js` pour l'installation). Il fonctionne alors comme en ouvrant
@@ -224,8 +226,8 @@ l'un des deux autres modes.
   réglable, restauration et téléchargement dans *Réglages*), copies de
   sécurité de `serveur.py` dans `sauvegardes/` à côté du fichier et, en
   option, une copie quotidienne tournante sur 7 jours à côté du fichier
-  WebDAV (`carnet.backup-lun.sqlite`…). Importer une base, la vider ou
-  recharger la démo sauvegarde d'abord la base actuelle.
+  WebDAV (`carnet.backup-lun.sqlite`…). Importer une base ou la vider
+  sauvegarde d'abord la base actuelle.
 - **Export Markdown** en `.zip` (arborescence des dossiers, images dans
   `_attachments`, archives dans `_Archives`, tâches hors notes dans
   `_Tâches.md`) et **import** de fichiers `.md`, d'un dossier (coffre
@@ -303,8 +305,7 @@ Désormais :
   modifiée ailleurs est chargée ou fusionnée, jamais écrasée ;
 - les onglets ouverts sur le même fichier se coordonnent (verrou Web Locks,
   BroadcastChannel) ;
-- importer une base, la vider ou recharger la démo sauvegarde d'abord la base
-  actuelle ;
+- importer une base ou la vider sauvegarde d'abord la base actuelle ;
 - la carte de la barre latérale montre en permanence où vont les données et
   signale un problème (serveur arrêté, autorisation à renouveler, fichier
   illisible) ;
@@ -500,3 +501,13 @@ Fichiers ajoutés : `serveur.py`, `lancer-carnet.bat` et
   serveur déjà en marche et en démarrait un autre sur le même fichier.
 - L'élagage des copies de sécurité supprimait d'abord la copie `…-2.sqlite`,
   pourtant la plus récente de deux copies faites dans la même seconde.
+
+## Retrait de la base de démonstration
+
+- Carnet ne crée plus de notes, tâches ni dossiers d'exemple : le premier
+  lancement ouvre une base vide, et le bouton « Démo » de la barre latérale
+  a disparu. Une base déjà remplie avec l'ancienne démonstration la garde :
+  « Vide » (en bas de la barre latérale) la remplace par une base vierge
+  après l'avoir mise dans les sauvegardes automatiques.
+- Tableau de bord (« Échéances à 7 jours ») et échéancier : un titre de tâche
+  ou de note trop long débordait sur la date au lieu d'être coupé par « … ».

@@ -291,8 +291,6 @@
           <div class="flex items-center gap-2.5 shrink-0">
             <button onclick="App.openSettingsModal()" class="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors" title="Préférences, sauvegardes, rappels, import / export">Réglages</button>
             <span class="text-zinc-300 dark:text-zinc-700">·</span>
-            <button onclick="App.confirmResetDemo()" class="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors" title="Réinitialiser la base de démonstration">Démo</button>
-            <span class="text-zinc-300 dark:text-zinc-700">·</span>
             <button onclick="App.confirmEmptyDb()" class="hover:text-rose-600 dark:hover:text-rose-400 transition-colors" title="Créer une base vide">Vide</button>
           </div>
         </div>
@@ -853,15 +851,15 @@
       /**
        * Enregistre la base : copie IndexedDB, puis écriture dans le fichier
        * principal s'il y en a un (Primary.save, en arrière-plan).
-       * keepPristine : ne pas lever le drapeau « démo intacte » (réécriture
+       * keepPristine : ne pas lever le drapeau « base vierge » (réécriture
        * d'une base inchangée, par exemple vers un fichier nouvellement choisi).
        */
       async saveBuffer(uint8Array, { skipAutoPush = false, keepPristine = false } = {}) {
-        // Toute sauvegarde réelle signifie que la base n'est plus la démo intacte,
+        // Toute sauvegarde réelle signifie que la base n'est plus la base vierge,
         // y compris celles faites sans envoi automatique (début de synchro,
         // sauvegarde manuelle) : la saisie qu'elles enregistrent était sinon
         // écrasée par la version distante à la synchro suivante. DB.init remet
-        // le drapeau après l'enregistrement initial de la démo.
+        // le drapeau après l'enregistrement initial de la base vide.
         if (!keepPristine) this.setPristine(false);
         const token = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
         const put = this.putItems([[this.KEY, uint8Array], [this.BASE_KEY, { ...(Primary.base || {}), token }]]);
@@ -918,7 +916,7 @@
 
       PRISTINE_KEY: 'pkm_local_pristine_v1',
 
-      /** Base locale « vierge » = jeu de démo généré automatiquement, jamais modifié. */
+      /** Base locale « vierge » = base vide créée au premier lancement, jamais modifiée. */
       isPristine() {
         try { return localStorage.getItem(this.PRISTINE_KEY) === '1'; } catch { return false; }
       },
@@ -2380,10 +2378,9 @@
         } else {
           this.instance = new this.SQL.Database();
           this.hasFts5 = this.createSchemaOn(this.instance);
-          this.seedDemoData();
           Storage.cancelScheduledSave();
           await Storage.saveBuffer(this.exportBytes(), { skipAutoPush: true });
-          // Base de démo générée automatiquement : si un fichier WebDAV existe
+          // Base vide créée automatiquement : si un fichier WebDAV existe
           // déjà, la première synchro le récupère au lieu de l'écraser.
           Storage.setPristine(true);
         }
@@ -2436,16 +2433,6 @@
         const db = new this.SQL.Database();
         this.replaceInstance(db);
         this.hasFts5 = this.createSchemaOn(db);
-        Storage.cancelScheduledSave();
-        WebDAV.resetSyncBaseline();
-        Storage.saveBuffer(this.exportBytes());
-      },
-
-      resetDemo() {
-        const db = new this.SQL.Database();
-        this.replaceInstance(db);
-        this.hasFts5 = this.createSchemaOn(db);
-        this.seedDemoData();
         Storage.cancelScheduledSave();
         WebDAV.resetSyncBaseline();
         Storage.saveBuffer(this.exportBytes());
@@ -3950,148 +3937,6 @@
           try { rem.close(); } catch {}
           try { merged.close(); } catch {}
         }
-      },
-
-      seedDemoData() {
-        const fTravail = this.createFolder('Travail', null);
-        const fWeb = this.createFolder('Projets Web', fTravail);
-        const fPkm = this.createFolder('Carnet', fWeb);
-        const fSpec = this.createFolder('Spec Persistance', fPkm);
-        const fAdmin = this.createFolder('Administration', fTravail);
-
-        const fPerso = this.createFolder('Personnel', null);
-        const fFin = this.createFolder('Finances', fPerso);
-        const fImpots = this.createFolder('Impôts 2026', fFin);
-
-        const dOverdue = Utils.todayStr(-2);
-        const dToday = Utils.todayStr(0);
-        const dIn2 = Utils.todayStr(2);
-        const dIn5 = Utils.todayStr(5);
-        const dIn12 = Utils.todayStr(12);
-
-        const nArch = this.createNote({
-          title: 'Architecture Carnet',
-          folder_id: fPkm,
-          pinned: 1,
-          content: `# Architecture Carnet
-
-Cette base locale fonctionne hors ligne grâce à **sql.js** (SQLite compilé en WebAssembly) et se synchronise entre plusieurs machines via **WebDAV**.
-
-## Principes clés
-- Stockage relationnel unique (notes, dossiers N1–N4, tâches et échéancier).
-- Synchronisation WebDAV multi-machines avec détection de conflits et fusion intelligente (LWW + tombstones).
-- Liens bidirectionnels vers [[Stratégie Persistance & WebDAV]] et [[Architecture Chiffrement]].
-- Étiquetage transversal : #pkm #dev/sqlite #webdav
-
-## Actions liées
-- [ ] Configurer le serveur WebDAV (Nextcloud / NAS / kDrive) @${dToday} !1 #webdav
-- [ ] Valider les triggers de profondeur N4 @${dOverdue} !1 #dev/sqlite
-- [ ] Finaliser le parseur Markdown et WikiLinks @${dIn2} >${dToday} !2 #pkm
-- [x] Configurer les vues SQL du tableau de bord !2`
-        });
-
-        this.createNote({
-          title: 'Stratégie Persistance & WebDAV',
-          folder_id: fSpec,
-          pinned: 1,
-          content: `# Stratégie Persistance & WebDAV
-
-La sauvegarde et la synchronisation multi-machines reposent sur quatre niveaux complémentaires :
-
-| Mécanisme | Rôle |
-| --- | --- |
-| IndexedDB | Auto-sauvegarde instantanée locale (400 ms) |
-| WebDAV (ETag + SHA-256) | Synchronisation sécurisée entre plusieurs postes |
-| Fusion intelligente SQLite | Résolution de conflits sans perte (LWW + copies de conflit) |
-| Export .sqlite | Portabilité et archivage hors ligne |
-
-Voir également [[Architecture Carnet]] pour le schéma global. #dev/sqlite #webdav #local-first
-
-- [ ] Tester la synchronisation croisée sur une deuxième machine @${dToday} !1 #webdav`
-        });
-
-        this.createNote({
-          title: 'Notes de réunion Q4',
-          folder_id: fAdmin,
-          content: `# Bilan trimestriel
-
-Point d'avancement sur les projets internes. Nous avons discuté de la Stratégie Persistance & WebDAV pour partager les comptes rendus entre ordinateur portable et poste fixe.
-
-> Priorité : garder un format ouvert SQLite synchronisable sans serveur propriétaire.
-
-#travail #bilan`
-        });
-
-        const nImpots = this.createNote({
-          title: 'Préparation Déclaration 2026',
-          folder_id: fImpots,
-          content: `# Déclaration fiscale 2026
-
-Rassembler l'ensemble des attestations annuelles avant l'échéance. #finances #impots
-
-- [ ] Rassembler les justificatifs bancaires @${dIn5} !1 #finances`
-        });
-
-        this.createNote({
-          title: 'Idée rapide à classer',
-          folder_id: null,
-          content: `# Capture rapide
-
-Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive pour la synchronisation WebDAV. #idees #webdav`
-        });
-
-        const tExport = this.createTask({
-          title: 'Vérifier la sauvegarde .sqlite sur WebDAV',
-          details: 'Contrôler le statut WebDAV et tester la restauration depuis l’instantané.',
-          folder_id: fPkm,
-          note_id: nArch,
-          status: 'in_progress',
-          priority: 1,
-          scheduled_date: dToday,
-          due_date: dToday,
-          recurrence: 'monthly',
-          tags: ['maintenance', 'webdav']
-        });
-
-        this.createTask({
-          title: 'Tester la connexion et les en-têtes CORS',
-          parent_task_id: tExport,
-          status: 'done',
-          priority: 2
-        });
-        this.createTask({
-          title: 'Vérifier la synchronisation sur la 2e machine',
-          parent_task_id: tExport,
-          status: 'todo',
-          priority: 2
-        });
-
-        this.createTask({
-          title: 'Relire le contrat hébergement',
-          folder_id: fAdmin,
-          status: 'waiting',
-          priority: 2,
-          due_date: dIn12,
-          recurrence: 'yearly',
-          tags: ['admin']
-        });
-
-        this.createTask({
-          title: 'Trier la boîte de réception des tâches',
-          status: 'todo',
-          priority: 3,
-          scheduled_date: dToday
-        });
-
-        this.createTask({
-          title: 'Vérifier le taux de prélèvement',
-          folder_id: fImpots,
-          note_id: nImpots,
-          status: 'todo',
-          priority: 2,
-          due_date: dIn5,
-          tags: ['finances']
-        });
       }
     };
 
@@ -4140,8 +3985,8 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
       /**
        * Oublie l'état de la dernière synchro : la prochaine synchro compare les
        * empreintes et demande quoi faire au lieu de pousser silencieusement la
-       * base locale par-dessus le fichier distant (base vidée, démo réinitialisée,
-       * import, changement de serveur ou de fichier).
+       * base locale par-dessus le fichier distant (base vidée, import,
+       * changement de serveur ou de fichier).
        */
       resetSyncBaseline() {
         this.pendingConflict = null;
@@ -4590,7 +4435,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           const localBytes = DB.exportBytes();
           const localHash = await this.sha256Hex(localBytes);
           const localChanged = !this.meta.lastSyncedHash || localHash !== this.meta.lastSyncedHash;
-          // Base de démo jamais modifiée : on ne la pousse jamais par-dessus un fichier distant existant.
+          // Base vierge jamais modifiée : on ne la pousse jamais par-dessus un fichier distant existant.
           const pristine = Storage.isPristine();
 
           // Mode forçage manuel (Pull ou Push explicite depuis les paramètres)
@@ -6488,9 +6333,9 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
                 </div>
                 ${next7.length ? `<div class="divide-y divide-zinc-100 dark:divide-zinc-800/80">${next7.map(t => `
                   <div class="py-2.5 flex items-center justify-between gap-3 text-[13px]">
-                    <div class="min-w-0">
-                      <button onclick="App.openTaskModal('${Utils.escAttrJs(t.id)}')" class="font-medium text-zinc-900 dark:text-zinc-100 hover:underline truncate block text-left">${Utils.esc(t.title)}</button>
-                      ${t.note_title ? `<button onclick="App.openNote('${Utils.escAttrJs(t.note_id)}')" class="text-[11px] text-blue-700 dark:text-blue-400 hover:underline mt-0.5 block">${Utils.esc(t.note_title)}</button>` : ''}
+                    <div class="min-w-0 flex-1">
+                      <button onclick="App.openTaskModal('${Utils.escAttrJs(t.id)}')" class="font-medium text-zinc-900 dark:text-zinc-100 hover:underline truncate block max-w-full text-left">${Utils.esc(t.title)}</button>
+                      ${t.note_title ? `<button onclick="App.openNote('${Utils.escAttrJs(t.note_id)}')" class="text-[11px] text-blue-700 dark:text-blue-400 hover:underline mt-0.5 truncate block max-w-full text-left">${Utils.esc(t.note_title)}</button>` : ''}
                     </div>
                     <span class="px-2 py-0.5 rounded-md border border-zinc-200/80 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-[11px] font-mono text-zinc-600 dark:text-zinc-300 tabular-nums shrink-0">${Utils.formatDateShort(t.due_date)}</span>
                   </div>
@@ -6561,7 +6406,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
                       <span class="flex items-center gap-2 text-zinc-800 dark:text-zinc-200 truncate"><span class="text-zinc-400">${Icons.file}</span><span class="truncate">${Utils.esc(n.title)}</span></span>
                       <span class="text-[11px] text-zinc-400 tabular-nums shrink-0">${Utils.formatDateShort(n.updated_at)}</span>
                     </button>
-                  `).join('')}
+                  `).join('') || '<p class="text-xs text-zinc-400 py-1">Aucune note.</p>'}
                 </div>
               </section>
             </div>
@@ -7406,10 +7251,10 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
               ${g.items.length ? `<div class="space-y-1.5">${g.items.map(t => `
                 <div class="px-4 py-3 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 flex items-center justify-between gap-3 text-[13px] shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
                   <div class="flex items-center gap-3 min-w-0">
-                    <input type="checkbox" ${t.status === 'done' ? 'checked' : ''} onclick="App.toggleTask('${Utils.escAttrJs(t.id)}')" class="rounded accent-zinc-900 dark:accent-zinc-100 cursor-pointer">
+                    <input type="checkbox" ${t.status === 'done' ? 'checked' : ''} onclick="App.toggleTask('${Utils.escAttrJs(t.id)}')" class="rounded accent-zinc-900 dark:accent-zinc-100 cursor-pointer shrink-0">
                     <div class="min-w-0">
-                      <button onclick="App.openTaskModal('${Utils.escAttrJs(t.id)}')" class="font-medium hover:underline truncate block text-left ${closed(t) ? 'line-through text-zinc-400' : 'text-zinc-900 dark:text-zinc-100'}">${Utils.esc(t.title)}</button>
-                      ${t.note_title ? `<button onclick="App.openNote('${Utils.escAttrJs(t.note_id)}')" class="text-[11px] text-blue-700 dark:text-blue-400 hover:underline mt-0.5 block">${Utils.esc(t.note_title)}</button>` : ''}
+                      <button onclick="App.openTaskModal('${Utils.escAttrJs(t.id)}')" class="font-medium hover:underline truncate block max-w-full text-left ${closed(t) ? 'line-through text-zinc-400' : 'text-zinc-900 dark:text-zinc-100'}">${Utils.esc(t.title)}</button>
+                      ${t.note_title ? `<button onclick="App.openNote('${Utils.escAttrJs(t.note_id)}')" class="text-[11px] text-blue-700 dark:text-blue-400 hover:underline mt-0.5 truncate block max-w-full text-left">${Utils.esc(t.note_title)}</button>` : ''}
                     </div>
                   </div>
                   <div class="flex items-center gap-2 shrink-0 text-[11px]">
@@ -8375,33 +8220,22 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         Utils.toast('Note supprimée', 'info');
       },
 
-      async replaceDatabase(kind) {
+      async replaceDatabase() {
         this.flushEditor();
         this.pendingEditorSave = null;
         this.pendingTitleNoteId = null;
         // La base remplacée (et, en mode fichier, le contenu du fichier) reste
         // récupérable dans les sauvegardes automatiques.
         await Storage.flushSave({ skipAutoPush: true });
-        try { await Backups.create(DB.exportBytes(), kind === 'demo' ? 'Avant réinitialisation (démo)' : 'Avant création d’une base vide'); } catch {}
-        if (kind === 'demo') DB.resetDemo();
-        else DB.createEmpty();
+        try { await Backups.create(DB.exportBytes(), 'Avant création d’une base vide'); } catch {}
+        DB.createEmpty();
         this.state.activeNoteId = null;
         this.state.taskFolderFilter = '';
         this.state.scheduleFolderFilter = '';
         this.state.listFilter = null;
         this.closeModal();
         this.navigate('dashboard');
-        Utils.toast(kind === 'demo' ? 'Base de démonstration restaurée' : 'Base vide créée', kind === 'demo' ? 'success' : 'info');
-      },
-
-      confirmResetDemo() {
-        this.openModal('Réinitialiser la base de démonstration', `
-          <p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">Remplacer la base actuelle par le jeu de données de démonstration initial ?${WebDAV.isConfigured() ? ' La prochaine synchronisation WebDAV vous demandera s’il faut conserver la version distante ou la remplacer.' : ''}</p>
-          <div class="flex justify-end gap-2 pt-2">
-            <button onclick="App.closeModal()" class="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">Annuler</button>
-            <button onclick="App.replaceDatabase('demo')" class="px-3.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 text-white font-medium">Réinitialiser</button>
-          </div>
-        `);
+        Utils.toast('Base vide créée', 'info');
       },
 
       confirmEmptyDb() {
@@ -8409,7 +8243,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           <p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">Effacer toutes les données locales actuelles et repartir sur une base SQLite vierge ?${WebDAV.isConfigured() ? ' La prochaine synchronisation WebDAV vous demandera s’il faut conserver la version distante ou la remplacer.' : ''}</p>
           <div class="flex justify-end gap-2 pt-2">
             <button onclick="App.closeModal()" class="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">Annuler</button>
-            <button onclick="App.replaceDatabase('empty')" class="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium">Créer base vide</button>
+            <button onclick="App.replaceDatabase()" class="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium">Créer base vide</button>
           </div>
         `);
       },
