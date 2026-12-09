@@ -165,7 +165,7 @@ class Coffre:
         # Identifiant stable du fichier : la page détecte ainsi un redémarrage
         # du serveur sur un autre fichier (et n'y mélange pas ses notes).
         self.ident = hashlib.sha256(str(chemin).encode('utf-8')).hexdigest()[:16]
-        self.motif_copie = re.compile(re.escape(chemin.stem) + r'-\d{8}-\d{6}(-\d+)?\.sqlite$')
+        self.motif_copie = re.compile(re.escape(chemin.stem) + r'-(\d{8}-\d{6})(?:-(\d+))?\.sqlite$')
 
     def _stat(self):
         try:
@@ -254,9 +254,16 @@ class Coffre:
             journal('Copie de sécurité impossible : {}'.format(err))
 
     def elaguer(self):
-        copies = sorted(p for p in self.sauvegardes.glob(glob.escape(self.chemin.stem) + '-*.sqlite')
-                        if p.is_file() and self.motif_copie.match(p.name))
-        for ancienne in copies[:-self.garder]:
+        # Ordre chronologique : horodatage, puis numéro. Le tri des noms plaçait
+        # « carnet-…-2.sqlite » avant la copie sans numéro de la même seconde,
+        # dont elle est pourtant la suivante : la plus récente partait la première.
+        copies = []
+        for p in self.sauvegardes.glob(glob.escape(self.chemin.stem) + '-*.sqlite'):
+            m = self.motif_copie.match(p.name)
+            if m and p.is_file():
+                copies.append(((m.group(1), int(m.group(2) or 1)), p))
+        copies.sort()
+        for _, ancienne in copies[:-self.garder]:
             try:
                 ancienne.unlink()
             except OSError:
@@ -540,28 +547,53 @@ def est_locale(hote):
     return hote in ('localhost', '::1') or hote.startswith('127.')
 
 
+def adresse_navigateur(hote):
+    """Adresse à ouvrir pour joindre un serveur qui écoute sur « hote ».
+
+    127.0.0.1 était toujours annoncé : injoignable si le serveur n'écoute que
+    sur 127.0.0.2, sur une adresse du réseau local ou (sous Windows) sur « :: ».
+    """
+    if hote in ('', '0.0.0.0', 'localhost'):
+        return '127.0.0.1'
+    if hote in ('::', '::1'):
+        return '[::1]'
+    return '[{}]'.format(hote) if ':' in hote else hote
+
+
 def fichier_verrou(coffre):
     return Path(tempfile.gettempdir()) / 'carnet-{}.json'.format(coffre.ident)
 
 
-def deja_lance(coffre):
-    """Adresse d'un serveur Carnet déjà lancé pour ce fichier, sinon None."""
+def deja_lance(coffre, hote):
+    """Adresse d'un serveur Carnet déjà lancé pour ce fichier, sinon None.
+
+    Il est interrogé à l'adresse qu'il a enregistrée si elle désigne cet
+    ordinateur (lancé avec --hote 127.0.0.2, ::1…), sinon à celle que ce
+    lancement utiliserait : auparavant toujours 127.0.0.1, qui ne le trouvait
+    pas ailleurs, et un second serveur démarrait sur le même fichier.
+    """
     try:
         infos = json.loads(fichier_verrou(coffre).read_text(encoding='utf-8'))
         port = int(infos['port'])
-        url = str(infos['url'])
-    except (OSError, ValueError, KeyError, TypeError):
+        enregistree = str(infos.get('url') or '')
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
-    ouvreur = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    requete = urllib.request.Request('http://127.0.0.1:{}/api/info'.format(port),
-                                     headers={'Host': '127.0.0.1:{}'.format(port)})
+    urls = ['http://{}:{}/'.format(adresse_navigateur(hote), port)]
     try:
-        with ouvreur.open(requete, timeout=1.5) as reponse:
-            infos = json.loads(reponse.read().decode('utf-8'))
-    except Exception:
-        return None
-    if infos.get('app') == 'carnet' and infos.get('id') == coffre.ident:
-        return url
+        if enregistree.startswith('http://') and est_locale(urlsplit(enregistree).hostname or ''):
+            urls.insert(0, enregistree.rstrip('/') + '/')
+    except ValueError:
+        pass
+    ouvreur = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for url in dict.fromkeys(urls):
+        try:
+            with ouvreur.open(url + 'api/info', timeout=1.5) as reponse:
+                reponse_infos = json.loads(reponse.read().decode('utf-8'))
+        except Exception:
+            continue
+        if isinstance(reponse_infos, dict) and reponse_infos.get('app') == 'carnet' \
+                and reponse_infos.get('id') == coffre.ident:
+            return url
     return None
 
 
@@ -614,7 +646,7 @@ def main(argv=None):
         sauvegardes = chemin.parent / 'sauvegardes'
     coffre = Coffre(chemin, sauvegardes, max(0, args.garder), max(1, args.intervalle))
 
-    existant = deja_lance(coffre)
+    existant = deja_lance(coffre, args.hote)
     if existant:
         print('Carnet est déjà lancé pour ce fichier : {}'.format(existant))
         if not args.sans_navigateur:
@@ -650,9 +682,7 @@ def main(argv=None):
         serveur.hotes_autorises = {'{}:{}'.format(n, port) for n in noms}
         if port == 80:
             serveur.hotes_autorises |= noms
-        serveur.url = 'http://127.0.0.1:{}/'.format(port) if args.hote != '::1' else 'http://[::1]:{}/'.format(port)
-    else:
-        serveur.url = 'http://127.0.0.1:{}/'.format(port)
+    serveur.url = 'http://{}:{}/'.format(adresse_navigateur(args.hote), port)
 
     verrou = fichier_verrou(coffre)
     try:
