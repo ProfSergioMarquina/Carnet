@@ -168,6 +168,15 @@
     .viz-hit:focus-visible { outline: 2px solid var(--viz-series-1); outline-offset: 2px; }
     .viz-tip { position: fixed; z-index: 80; pointer-events: none; padding: 4px 8px; border-radius: 6px; font-size: 11px; background: #18181b; color: #fafafa; box-shadow: 0 4px 12px rgba(0,0,0,.15); white-space: nowrap; }
     .dark .viz-tip { background: #f4f4f5; color: #18181b; }
+
+    /* Carte « Enregistrement des données » : fichier à réautoriser, serveur arrêté, erreur */
+    #sidebar-storage-card[data-tone="warn"] { border-color: #fcd34d; background: #fffbeb; }
+    .dark #sidebar-storage-card[data-tone="warn"] { border-color: rgba(217, 119, 6, 0.5); background: rgba(120, 53, 15, 0.28); }
+    #sidebar-storage-card[data-tone="error"] { border-color: #fda4af; background: #fff1f2; }
+    .dark #sidebar-storage-card[data-tone="error"] { border-color: rgba(225, 29, 72, 0.5); background: rgba(136, 19, 55, 0.28); }
+    #sidebar-storage-card[data-tone="warn"] #storage-icon { color: #d97706; }
+    #sidebar-storage-card[data-tone="error"] #storage-icon { color: #e11d48; }
+    .storage-path { overflow-wrap: anywhere; }
   </style>
 </head>
 <body class="bg-[#FAFAFA] text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100 h-screen overflow-hidden antialiased selection:bg-zinc-900/10 dark:selection:bg-zinc-100/20">
@@ -176,7 +185,7 @@
   <div id="boot-screen" class="fixed inset-0 z-50 flex flex-col items-center justify-center bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 p-6">
     <div class="w-8 h-8 border-2 border-zinc-900 dark:border-zinc-100 border-t-transparent rounded-full animate-spin mb-4"></div>
     <h1 class="text-sm font-semibold tracking-tight">Initialisation du moteur SQLite local…</h1>
-    <p id="boot-status" class="text-xs text-zinc-500 dark:text-zinc-400 mt-1">Chargement de sql-wasm.wasm et ouverture du coffre IndexedDB</p>
+    <p id="boot-status" class="text-xs text-zinc-500 dark:text-zinc-400 mt-1">Chargement de sql-wasm.wasm et de la base</p>
   </div>
 
   <!-- Conteneur principal 3 panneaux (CSS Grid) -->
@@ -245,8 +254,20 @@
         </div>
       </div>
 
-      <!-- Pied de panneau : Statut SQLite, WebDAV & Sauvegarde -->
+      <!-- Pied de panneau : enregistrement des données, WebDAV, import / export -->
       <div class="p-3 border-t border-zinc-200/90 dark:border-zinc-800 bg-white/70 dark:bg-zinc-900/90 space-y-2.5 shrink-0 text-[11px]">
+        <!-- Où sont enregistrées les données : fichier sur le disque, serveur local ou navigateur -->
+        <button id="sidebar-storage-card" type="button" onclick="App.onStorageCardClick()" data-tone="neutral" title="Où sont enregistrées les données" class="w-full p-2 rounded-lg bg-zinc-100/80 dark:bg-zinc-800/70 border border-zinc-200/80 dark:border-zinc-700/80 flex items-center gap-2 text-left group">
+          <span id="storage-icon" class="text-zinc-500 dark:text-zinc-400 shrink-0"></span>
+          <span class="min-w-0 flex-1">
+            <span id="storage-title" class="block font-medium text-zinc-800 dark:text-zinc-200 truncate group-hover:underline">Enregistrement des données</span>
+            <span id="sqlite-status" class="flex items-center gap-1.5 text-[10px] text-zinc-500 dark:text-zinc-400 truncate">
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-600 shrink-0"></span>
+              <span>SQLite prêt</span>
+            </span>
+          </span>
+          <span id="fts-badge" class="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 font-mono text-[10px] text-zinc-500 shrink-0">SQL</span>
+        </button>
         <!-- Statut WebDAV compact -->
         <div id="sidebar-webdav-card" class="p-2 rounded-lg bg-zinc-100/80 dark:bg-zinc-800/70 border border-zinc-200/80 dark:border-zinc-700/80 flex items-center justify-between gap-2">
           <button onclick="App.openWebDavModal()" class="flex items-center gap-2 min-w-0 flex-1 text-left group">
@@ -261,20 +282,12 @@
           </button>
         </div>
 
-        <div class="flex items-center justify-between text-zinc-500 dark:text-zinc-400">
-          <span id="sqlite-status" class="flex items-center gap-1.5 truncate">
-            <span class="w-1.5 h-1.5 rounded-full bg-emerald-600 shrink-0"></span>
-            <span>SQLite prêt</span>
-          </span>
-          <span id="fts-badge" class="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 font-mono text-[10px] text-zinc-500">SQL</span>
-        </div>
         <div class="grid grid-cols-2 gap-1.5">
           <button onclick="App.exportSqlite()" class="px-2.5 py-1.5 rounded-md bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-900 font-medium text-center transition-colors">Exporter .sqlite</button>
           <button onclick="document.getElementById('import-sqlite-input').click()" class="px-2.5 py-1.5 rounded-md bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 font-medium text-center transition-colors">Importer</button>
           <input id="import-sqlite-input" type="file" accept=".sqlite,.db,.sqlite3" class="hidden">
         </div>
-        <div class="flex items-center justify-between gap-2 pt-0.5 text-zinc-500">
-          <button onclick="App.linkLocalSqliteFile()" id="btn-link-fs" class="text-[11px] text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:underline truncate transition-colors">Lier fichier local</button>
+        <div class="flex items-center justify-end gap-2 pt-0.5 text-zinc-500">
           <div class="flex items-center gap-2.5 shrink-0">
             <button onclick="App.openSettingsModal()" class="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors" title="Préférences, sauvegardes, rappels, import / export">Réglages</button>
             <span class="text-zinc-300 dark:text-zinc-700">·</span>
@@ -421,6 +434,9 @@
       image: '<svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/></svg>',
       width: '<svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12H3"/><path d="m7 8-4 4 4 4"/><path d="m17 8 4 4-4 4"/></svg>',
       template: '<svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="7" x="3" y="3" rx="1"/><rect width="9" height="7" x="3" y="14" rx="1"/><rect width="5" height="7" x="16" y="14" rx="1"/></svg>',
+      disk: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>',
+      server: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>',
+      browser: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 8h20"/><path d="M6 4v4"/><path d="M10 4v4"/></svg>',
       cloud: '<svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>'
     };
 
@@ -687,28 +703,46 @@
     };
 
     /* =========================================================================
-       2. COUCHE PERSISTANCE (IndexedDB + Instantané Pré-Synchro + File System)
+       2. COPIE DE SECOURS DANS LE NAVIGATEUR (IndexedDB + instantané pré-synchro)
+       La base fait foi dans le fichier .sqlite (section 2 bis) ; IndexedDB en
+       garde une copie pour démarrer même si ce fichier est momentanément
+       inaccessible. En mode « navigateur seul », c'est le seul enregistrement.
        ========================================================================= */
     const Storage = {
       DB_NAME: 'pkm_sqlite_vault_v1',
       STORE_NAME: 'vault',
       KEY: 'main_sqlite_db',
+      // État du fichier principal intégré dans la copie ci-dessus. Écrit dans la
+      // même transaction que la base : les deux restent cohérents, même avec
+      // plusieurs onglets ouverts ou une fermeture brutale.
+      BASE_KEY: 'main_sqlite_base',
       BACKUP_KEY: 'prev_sqlite_db',
       BACKUP_META_KEY: 'prev_sqlite_meta',
-      fileHandle: null,
       saveTimer: null,
+      idbPromise: null,
+      lastPut: Promise.resolve(),
+      lastToken: null,
 
       openIDB() {
-        return new Promise((resolve, reject) => {
+        // Une seule connexion : les transactions s'exécutent dans l'ordre des
+        // appels, donc la dernière sauvegarde demandée est la dernière écrite.
+        if (this.idbPromise) return this.idbPromise;
+        this.idbPromise = new Promise((resolve, reject) => {
           const req = indexedDB.open(this.DB_NAME, 1);
           req.onupgradeneeded = () => {
             if (!req.result.objectStoreNames.contains(this.STORE_NAME)) {
               req.result.createObjectStore(this.STORE_NAME);
             }
           };
-          req.onsuccess = () => resolve(req.result);
-          req.onerror = () => reject(req.error);
+          req.onsuccess = () => {
+            const idb = req.result;
+            idb.onversionchange = () => { idb.close(); this.idbPromise = null; };
+            idb.onclose = () => { this.idbPromise = null; };
+            resolve(idb);
+          };
+          req.onerror = () => { this.idbPromise = null; reject(req.error); };
         });
+        return this.idbPromise;
       },
 
       async getItem(key) {
@@ -727,12 +761,19 @@
       },
 
       async putItem(key, value) {
+        return this.putItems([[key, value]]);
+      },
+
+      /** Écrit plusieurs clés dans une seule transaction (tout ou rien). */
+      async putItems(entries) {
         const idb = await this.openIDB();
         return await new Promise((resolve, reject) => {
           const tx = idb.transaction(this.STORE_NAME, 'readwrite');
-          tx.objectStore(this.STORE_NAME).put(value, key);
+          const store = tx.objectStore(this.STORE_NAME);
+          for (const [key, value] of entries) store.put(value, key);
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('Transaction IndexedDB annulée'));
         });
       },
 
@@ -741,6 +782,26 @@
         return await new Promise((resolve, reject) => {
           const tx = idb.transaction(this.STORE_NAME, 'readwrite');
           tx.objectStore(this.STORE_NAME).delete(key);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      },
+
+      /**
+       * Met à jour l'état de référence rangé avec la copie, seulement si cette
+       * copie est encore celle de la sauvegarde « token » : un autre onglet a pu
+       * en enregistrer une autre entre-temps, qui n'intègre pas forcément ce fichier.
+       */
+      async updateBaseIf(token, base) {
+        if (!token) return;
+        const idb = await this.openIDB();
+        return await new Promise((resolve, reject) => {
+          const tx = idb.transaction(this.STORE_NAME, 'readwrite');
+          const store = tx.objectStore(this.STORE_NAME);
+          const req = store.get(this.BASE_KEY);
+          req.onsuccess = () => {
+            if (req.result && req.result.token === token) store.put({ ...base, token }, this.BASE_KEY);
+          };
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error);
         });
@@ -771,33 +832,35 @@
         return await this.getItem(this.BACKUP_KEY);
       },
 
-      async saveBuffer(uint8Array, { skipAutoPush = false } = {}) {
+      /**
+       * Enregistre la base : copie IndexedDB, puis écriture dans le fichier
+       * principal s'il y en a un (Primary.save, en arrière-plan).
+       * keepPristine : ne pas lever le drapeau « démo intacte » (réécriture
+       * d'une base inchangée, par exemple vers un fichier nouvellement choisi).
+       */
+      async saveBuffer(uint8Array, { skipAutoPush = false, keepPristine = false } = {}) {
         // Toute sauvegarde réelle signifie que la base n'est plus la démo intacte,
         // y compris celles faites sans envoi automatique (début de synchro,
         // sauvegarde manuelle) : la saisie qu'elles enregistrent était sinon
         // écrasée par la version distante à la synchro suivante. DB.init remet
         // le drapeau après l'enregistrement initial de la démo.
-        this.setPristine(false);
+        if (!keepPristine) this.setPristine(false);
+        const token = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+        const put = this.putItems([[this.KEY, uint8Array], [this.BASE_KEY, { ...(Primary.base || {}), token }]]);
+        this.lastPut = put.catch(() => {});
+        this.lastToken = token;
+        // Mise en file avant toute attente : les écritures du fichier suivent
+        // ainsi l'ordre des sauvegardes.
+        Primary.save(uint8Array, token);
+        let cached = true;
         try {
-          await this.putItem(this.KEY, uint8Array);
+          await put;
         } catch (err) {
+          cached = false;
           console.error('Erreur sauvegarde IndexedDB :', err);
-          App.updateStatus('Erreur sauvegarde', 'error');
-          return;
         }
-        Backups.maybeCreate(uint8Array);
-        // Une erreur d'écriture du fichier lié ne doit ni masquer la sauvegarde
-        // IndexedDB réussie, ni bloquer l'envoi WebDAV.
-        if (this.fileHandle) {
-          try {
-            await this.writeToLinkedFile(uint8Array);
-          } catch (err) {
-            console.warn('Écriture du fichier local lié impossible :', err);
-            Utils.toast(`Fichier local lié non mis à jour : ${err.message}`, 'warn');
-          }
-        }
-        const time = new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-        App.updateStatus(`Enregistré · ${time}`, 'ok');
+        if (cached) Backups.maybeCreate(uint8Array);
+        Primary.noteCached(cached);
         if (!skipAutoPush) {
           WebDAV.markLocalDirty();
           WebDAV.scheduleAutoPush();
@@ -808,7 +871,7 @@
         // Compteur de modifications : permet à la synchro de détecter une édition
         // survenue pendant un transfert réseau (et de ne pas l'écraser).
         this.changeCounter++;
-        App.updateStatus('Sauvegarde locale…', 'busy');
+        App.updateStatus('Sauvegarde…', 'busy');
         clearTimeout(this.saveTimer);
         this.saveTimer = setTimeout(() => {
           this.saveTimer = null;
@@ -849,13 +912,6 @@
         } catch {}
       },
 
-      async writeToLinkedFile(uint8Array) {
-        if (!this.fileHandle) return;
-        const writable = await this.fileHandle.createWritable();
-        await writable.write(uint8Array);
-        await writable.close();
-      },
-
       downloadBlob(blob, filename) {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -865,6 +921,919 @@
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    };
+
+    /* =========================================================================
+       2 bis. ENREGISTREMENT PRINCIPAL : UN VRAI FICHIER .SQLITE SUR LE DISQUE
+       - « serveur » : page servie par serveur.py, qui écrit la base dans un
+         fichier (api/info, api/base ; ETag + If-Match : refus 412 si le fichier
+         a changé depuis la dernière lecture) ;
+       - « fichier » : fichier .sqlite choisi dans l'ordinateur et écrit
+         directement (File System Access API : Chrome, Edge, Opera… sur ordinateur) ;
+       - sinon « navigateur seul » (IndexedDB), comme auparavant.
+       Avant chaque écriture, Carnet vérifie que le fichier n'a pas été modifié
+       ailleurs (autre onglet, autre navigateur, autre machine via un dossier
+       synchronisé) : il recharge alors la version du fichier, ou fusionne si
+       les deux ont changé, au lieu d'écraser.
+       ========================================================================= */
+    const Primary = {
+      HANDLE_KEY: 'data_file_handle',
+      MARKER_KEY: 'pkm_primary_marker_v1',
+      POLL_MS: 15000,
+      kind: null,           // 'server' | 'file' | null (navigateur seul)
+      status: 'none',       // none | ok | saving | permission | offline | error | invalid
+      handle: null,         // FileSystemFileHandle (mode fichier)
+      fileId: null,         // identifiant attribué au fichier lié
+      info: null,           // réponse de api/info (mode serveur)
+      base: null,           // { kind, id, label, hash, tag, syncedAt } : dernier état commun base locale / fichier
+      pending: null,        // { bytes, token } : version à écrire (la plus récente l'emporte)
+      pendingRemote: null,  // version du fichier à intégrer (lue au démarrage)
+      wantCheck: false,
+      forceRead: false,
+      invalidTag: null,
+      running: null,
+      ready: false,
+      chain: Promise.resolve(),
+      lastError: '',
+      failedAt: 0,
+      lastSavedAt: null,
+      pollTimer: null,
+      channel: null,
+      adoptCtx: null,
+
+      /** Écriture directe dans un fichier possible (Chrome, Edge, Opera… sur ordinateur). */
+      supportsFiles() {
+        return typeof window.showSaveFilePicker === 'function'
+          && typeof window.showOpenFilePicker === 'function'
+          && typeof FileSystemFileHandle !== 'undefined'
+          && 'createWritable' in FileSystemFileHandle.prototype;
+      },
+
+      /** Le fichier peut-il être écrit maintenant ? */
+      active() {
+        return Boolean(this.kind) && (this.status === 'ok' || this.status === 'saving');
+      },
+
+      identity() {
+        if (this.kind === 'server') return this.info?.id || this.base?.id || null;
+        if (this.kind === 'file') return this.fileId;
+        return null;
+      },
+
+      label() {
+        if (this.kind === 'server') return this.info?.fichier || this.base?.label || 'serveur local';
+        if (this.kind === 'file') return this.handle?.name || this.base?.label || 'fichier';
+        return '';
+      },
+
+      shortLabel() {
+        const l = this.label();
+        return l.split(/[\\/]/).pop() || l;
+      },
+
+      freshBase() {
+        return { kind: this.kind, id: this.identity(), label: this.label(), hash: null, tag: null, syncedAt: null };
+      },
+
+      timeLabel(date = new Date()) {
+        return date.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      },
+
+      /** Serveur Carnet derrière cette page ? { app:'carnet', … }, { absent } ou { unreachable }. */
+      async fetchInfo() {
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+        let res;
+        try {
+          res = await fetch('api/info', { cache: 'no-store', headers: { Accept: 'application/json' }, signal: ctrl?.signal });
+        } catch {
+          return { unreachable: true };
+        } finally {
+          clearTimeout(timer);
+        }
+        if (!res.ok) return { absent: true };
+        try {
+          const info = await res.json();
+          return info && info.app === 'carnet' && info.id ? info : { absent: true };
+        } catch {
+          return { absent: true };
+        }
+      },
+
+      /** Détermine le mode d'enregistrement, sans rien lire du fichier. */
+      async open(cacheBase) {
+        this.kind = null;
+        this.status = 'none';
+        if (/^https?:$/.test(location.protocol)) {
+          const info = await this.fetchInfo();
+          if (info.app === 'carnet') {
+            this.kind = 'server';
+            this.info = info;
+            this.status = 'ok';
+            return;
+          }
+          if (info.unreachable && cacheBase?.kind === 'server') {
+            // Page servie par le cache hors ligne alors que serveur.py est arrêté.
+            this.kind = 'server';
+            this.status = 'offline';
+            this.lastError = 'Serveur Carnet arrêté ou injoignable';
+            return;
+          }
+        }
+        if (!this.supportsFiles()) return;
+        const stored = await Storage.getItem(this.HANDLE_KEY);
+        if (!stored || !stored.handle) return;
+        this.kind = 'file';
+        this.handle = stored.handle;
+        this.fileId = stored.id;
+        let perm = 'denied';
+        try { perm = await this.handle.queryPermission({ mode: 'readwrite' }); } catch {}
+        this.status = perm === 'granted' ? 'ok' : 'permission';
+      },
+
+      /**
+       * Au démarrage, avant l'ouverture de la base : choisit entre la copie du
+       * navigateur (cache) et le fichier principal. Retourne
+       * { bytes, fromPrimary, push, notice }.
+       */
+      async prepare(cache) {
+        const cacheBase = await Storage.getItem(Storage.BASE_KEY);
+        Storage.lastToken = cacheBase?.token || null;
+        await this.open(cacheBase);
+        const out = { bytes: cache, fromPrimary: false, push: false, notice: null };
+        if (!this.kind) { this.base = null; return out; }
+        const { token, ...stored } = cacheBase || {};
+        const sameId = Boolean(cacheBase && stored.kind === this.kind && stored.id && stored.id === this.identity());
+        if (sameId || (this.kind === 'server' && !this.info)) this.base = { ...stored, label: this.label() };
+        else this.base = this.freshBase();
+        if (!this.active()) return out;   // accès à réautoriser, serveur injoignable : la copie suffit
+
+        let remote;
+        try {
+          remote = await this.readRemote();
+        } catch (err) {
+          this.fail(err, { quiet: true });
+          return out;
+        }
+        const hasCache = Boolean(cache && cache.byteLength && WebDAV.isValidSqlite(cache));
+        if (!remote.exists) {
+          // Fichier neuf ou vide : on y écrira la base du navigateur.
+          this.base = { ...this.base, hash: null, tag: remote.tag };
+          out.push = hasCache;
+          return out;
+        }
+        const check = DB.inspectBytes(remote.bytes);
+        if (!check.ok) {
+          this.setInvalid(check.error, remote.tag);
+          return out;
+        }
+        const remoteHash = await WebDAV.sha256Hex(remote.bytes);
+        const useRemote = () => {
+          this.base = { ...this.base, hash: remoteHash, tag: remote.tag, syncedAt: Utils.nowIso() };
+          this.writeMarker();
+          out.bytes = remote.bytes;
+          out.fromPrimary = true;
+          return out;
+        };
+        if (!hasCache) return useRemote();
+        const cacheHash = await WebDAV.sha256Hex(cache);
+        if (cacheHash === remoteHash) {
+          this.base = { ...this.base, hash: remoteHash, tag: remote.tag, syncedAt: (sameId && this.base.syncedAt) || Utils.nowIso() };
+          this.writeMarker();
+          return out;
+        }
+        if (!sameId || !this.base.hash) {
+          // Fichier jamais associé à cette copie : il fait foi ; la copie du
+          // navigateur est gardée dans les sauvegardes automatiques.
+          if (!Storage.isPristine()) {
+            try { await Backups.create(cache, `Avant ouverture de ${this.shortLabel()}`); } catch {}
+            out.notice = 'replaced';
+          }
+          return useRemote();
+        }
+        const localChanged = cacheHash !== this.base.hash;
+        const remoteChanged = remoteHash !== this.base.hash;
+        if (!remoteChanged) {
+          // Seule la copie du navigateur a avancé (écriture interrompue) : la renvoyer.
+          this.base = { ...this.base, tag: remote.tag };
+          out.push = true;
+          return out;
+        }
+        if (!localChanged || Storage.isPristine()) return useRemote();
+        // Les deux ont changé : ouvrir la copie, puis fusionner avec le fichier.
+        this.pendingRemote = { ...remote, hash: remoteHash };
+        return out;
+      },
+
+      /** Après l'affichage : fusion ou envoi en attente, surveillance du fichier. */
+      start(out) {
+        this.ready = true;
+        if (typeof BroadcastChannel === 'function') {
+          try {
+            this.channel = new BroadcastChannel('carnet-fichier-principal');
+            this.channel.onmessage = (e) => {
+              if (e.data && e.data.type === 'written' && e.data.id === this.identity()) this.requestCheck();
+            };
+          } catch {}
+        }
+        if (out.notice === 'replaced') {
+          Utils.toast(`Base ouverte depuis ${this.shortLabel()} ; la version précédente de ce navigateur est dans Réglages → Sauvegardes.`, 'info');
+        }
+        if (this.status === 'permission') {
+          Utils.toast(`Cliquez sur « Réautoriser ${this.shortLabel()} » en bas à gauche pour enregistrer de nouveau dans le fichier.`, 'warn');
+        } else if (this.status === 'offline' || this.status === 'error') {
+          Utils.toast(`${this.lastError} — les modifications sont gardées dans ce navigateur.`, 'warn');
+        }
+        if (out.push) Storage.saveBuffer(DB.exportBytes(), { skipAutoPush: true, keepPristine: true });
+        if (this.kind) this.startWatching();
+        else this.askPersistence();
+        this.updateUI();
+        this.kick();
+      },
+
+      startWatching() {
+        if (this.pollTimer) return;
+        this.pollTimer = setInterval(() => {
+          if (document.visibilityState === 'visible') this.requestCheck();
+        }, this.POLL_MS);
+      },
+
+      stopWatching() {
+        clearInterval(this.pollTimer);
+        this.pollTimer = null;
+      },
+
+      /** Vérifier si le fichier a changé (retour sur l'onglet, minuterie, autre onglet). */
+      requestCheck() {
+        if (!this.kind || !this.ready) return;
+        if (this.status === 'permission') {
+          if (!this.handle) return;
+          this.handle.queryPermission({ mode: 'readwrite' }).then((p) => {
+            if (p === 'granted' && this.status === 'permission') {
+              this.setStatus('ok');
+              this.requestCheck();
+            }
+          }).catch(() => {});
+          return;
+        }
+        this.wantCheck = true;
+        // Onglet caché : la vérification attendra son retour au premier plan.
+        if (document.visibilityState === 'visible' || this.pending) this.kick({ force: true });
+      },
+
+      /** Appelée à chaque sauvegarde, jamais attendue : l'écriture se fait en arrière-plan. */
+      save(bytes, token) {
+        if (!this.kind) return;
+        this.pending = { bytes, token };
+        this.kick();
+      },
+
+      /** Après la copie IndexedDB : ligne d'état sous la carte d'enregistrement. */
+      noteCached(cached) {
+        if (!this.kind) {
+          App.updateStatus(cached ? `Enregistré · ${this.timeLabel()}` : 'Erreur sauvegarde', cached ? 'ok' : 'error');
+        } else if (this.active()) {
+          if (this.pending || this.running) App.updateStatus('Enregistrement…', 'busy');
+        } else {
+          App.updateStatus(cached ? `Copie navigateur · ${this.timeLabel()}` : 'Erreur sauvegarde', cached ? 'busy' : 'error');
+        }
+      },
+
+      /** Exclusion mutuelle entre onglets (Web Locks) et dans l'onglet (file de promesses). */
+      exclusive(fn) {
+        const run = () => (navigator.locks && typeof navigator.locks.request === 'function')
+          ? navigator.locks.request('carnet-fichier-principal', () => fn())
+          : fn();
+        const p = this.chain.then(run, run);
+        this.chain = p.catch(() => {});
+        return p;
+      },
+
+      kick({ force = false } = {}) {
+        if (!this.ready || !this.kind || this.running || this.status === 'permission') return;
+        if (!this.pending && !this.wantCheck && !this.pendingRemote) return;
+        if (!force && (this.status === 'offline' || this.status === 'error') && Date.now() - this.failedAt < 5000) return;
+        this.running = this.exclusive(() => this.pump())
+          .catch((err) => console.warn('Fichier de données :', err))
+          .finally(() => {
+            this.running = null;
+            this.updateUI();
+            if (this.pending && this.active()) setTimeout(() => this.kick(), 0);
+          });
+      },
+
+      /**
+       * Boucle d'échange avec le fichier (sous verrou) : intègre d'abord ses
+       * modifications éventuelles, puis écrit la dernière version locale si
+       * elle diffère de ce qu'il contient.
+       */
+      async pump() {
+        for (let round = 0; round < 12; round++) {
+          if (!this.kind || this.status === 'permission') return;
+          if (this.pendingRemote || this.wantCheck) {
+            let remote = this.pendingRemote;
+            this.pendingRemote = null;
+            this.wantCheck = false;
+            try {
+              if (this.kind === 'server') await this.ensureServerInfo();
+              if (!remote) {
+                const peek = await this.peekRemote();
+                if (!peek.exists) remote = { exists: false, tag: peek.tag };
+                else if (peek.tag !== this.base.tag || this.forceRead || this.status === 'invalid') remote = await this.readRemote();
+              }
+              this.forceRead = false;
+              if (remote && remote.exists) await this.absorb(remote);
+              else if (remote) this.onRemoteMissing(remote.tag);
+              if (this.status !== 'invalid') this.setStatus('ok');
+            } catch (err) {
+              this.wantCheck = true;
+              if (err && err.code === 'identity') { this.info = null; continue; }
+              this.fail(err);
+              return;
+            }
+            continue;
+          }
+          if (!this.pending || this.status === 'invalid') return;
+          const job = this.pending;
+          this.pending = null;
+          await Storage.lastPut;   // la copie du navigateur contient au moins cette version
+          try {
+            if (this.kind === 'server') await this.ensureServerInfo();
+            const hash = await WebDAV.sha256Hex(job.bytes);
+            if (hash === this.base.hash) {
+              this.markSaved();
+              continue;
+            }
+            this.setStatus('saving');
+            const res = await this.writeRemote(job.bytes);
+            if (res.conflict) {
+              // Modifié ailleurs depuis la dernière lecture : intégrer d'abord.
+              if (!this.pending) this.pending = job;
+              this.wantCheck = true;
+              this.forceRead = Boolean(res.reread);
+              continue;
+            }
+            this.base = { ...this.base, hash, tag: res.tag, syncedAt: Utils.nowIso() };
+            this.writeMarker();
+            Storage.updateBaseIf(job.token, this.base).catch(() => {});
+            if (this.channel) {
+              try { this.channel.postMessage({ type: 'written', id: this.identity() }); } catch {}
+            }
+            this.markSaved();
+          } catch (err) {
+            if (!this.pending && !(err && err.retryable === false)) this.pending = job;
+            if (err && err.code === 'identity') { this.info = null; this.wantCheck = true; continue; }
+            this.fail(err);
+            return;
+          }
+        }
+        // Le fichier change sans cesse : nouvel essai au prochain contrôle.
+        this.wantCheck = true;
+      },
+
+      /**
+       * Intègre la version du fichier : rien à faire, rechargement (la base
+       * locale n'a pas changé depuis le dernier échange) ou fusion (les deux ont changé).
+       */
+      async absorb(remote) {
+        const remoteHash = remote.hash || await WebDAV.sha256Hex(remote.bytes);
+        if (remoteHash === this.base.hash) {
+          // Contenu identique, fichier simplement réécrit ou touché.
+          this.base = { ...this.base, tag: remote.tag };
+          this.writeMarker();
+          if (this.status === 'invalid') this.status = 'ok';
+          return 'same';
+        }
+        const check = DB.inspectBytes(remote.bytes);
+        if (!check.ok) {
+          this.setInvalid(check.error, remote.tag);
+          return 'invalid';
+        }
+        if (this.status === 'invalid') this.status = 'ok';
+        const snap = await this.snapshotLocal();
+        const remoteState = { hash: remoteHash, tag: remote.tag };
+        if (snap.hash === remoteHash) {
+          this.base = { ...this.base, ...remoteState, syncedAt: Utils.nowIso() };
+          this.writeMarker();
+          Storage.updateBaseIf(Storage.lastToken, this.base).catch(() => {});
+          return 'equal';
+        }
+        const label = this.shortLabel();
+        const unknownBase = !this.base.hash;
+        const localChanged = unknownBase || snap.hash !== this.base.hash;
+        App.flushEditor();
+        if (Storage.changeCounter !== snap.counter) {
+          // Saisie pendant la lecture : recommencer avec la version à jour.
+          this.pendingRemote = { ...remote, hash: remoteHash };
+          return 'retry';
+        }
+        if (!localChanged || Storage.isPristine()) {
+          this.base = { ...this.base, ...remoteState, syncedAt: Utils.nowIso() };
+          this.writeMarker();
+          const saving = DB.loadFromUint8(remote.bytes);
+          App.afterDatabaseReplaced();
+          await saving;
+          return 'loaded';
+        }
+        const local = DB.exportBytes();
+        if (unknownBase) {
+          // Fichier jamais associé à cette base (le serveur en utilise un autre) :
+          // il fait foi ; la base locale est gardée dans les sauvegardes automatiques.
+          this.base = { ...this.base, ...remoteState, syncedAt: Utils.nowIso() };
+          this.writeMarker();
+          const saving = DB.loadFromUint8(remote.bytes);
+          App.afterDatabaseReplaced();
+          try { await Backups.create(local, `Avant ouverture de ${label}`); } catch {}
+          await saving;
+          Utils.toast(`Base ouverte depuis ${label} ; la version précédente de ce navigateur est dans Réglages → Sauvegardes.`, 'info');
+          return 'replaced';
+        }
+        // Les deux versions ont changé : fusion, avec copie de conflit pour une
+        // note modifiée des deux côtés depuis le dernier échange.
+        const res = DB.smartMergeBytes(local, remote.bytes, this.base.syncedAt, WebDAV.config?.deviceName || 'Navigateur', 'Fichier');
+        // syncedAt conservé : la version fusionnée n'est pas encore écrite.
+        this.base = { ...this.base, ...remoteState };
+        this.writeMarker();
+        const saving = DB.loadFromUint8(res.bytes);
+        App.afterDatabaseReplaced();
+        try { await Backups.create(local, `Avant fusion avec ${label}`); } catch {}
+        await saving;
+        const copies = res.stats.conflictCopies;
+        Utils.toast(`${label} a été modifié ailleurs : versions fusionnées${copies ? ` (${copies} copie(s) de conflit)` : ''}`, copies ? 'warn' : 'info');
+        return 'merged';
+      },
+
+      /** Version locale à jour (saisie en attente comprise) et son empreinte. */
+      async snapshotLocal() {
+        let snap = null;
+        for (let i = 0; i < 5; i++) {
+          App.flushEditor();
+          await Storage.flushSave();
+          const counter = Storage.changeCounter;
+          const bytes = DB.exportBytes();
+          const hash = await WebDAV.sha256Hex(bytes);
+          snap = { bytes, hash, counter };
+          if (Storage.changeCounter === counter) break;
+        }
+        return snap;
+      },
+
+      /** Fichier vide ou supprimé côté serveur : y réécrire la base locale. */
+      onRemoteMissing(tag) {
+        this.base = { ...this.base, hash: null, tag };
+        this.writeMarker();
+        if (this.status === 'invalid') this.status = 'ok';
+        if (!this.pending) Storage.saveBuffer(DB.exportBytes(), { skipAutoPush: true, keepPristine: true });
+      },
+
+      /* ---- Accès au fichier : serveur.py ---- */
+
+      async ensureServerInfo() {
+        if (this.info) return;
+        const info = await this.fetchInfo();
+        if (info.unreachable) throw new TypeError('Serveur Carnet injoignable');
+        if (!info.app) {
+          const err = new Error('cette adresse ne sert plus Carnet par serveur.py');
+          err.retryable = false;
+          throw err;
+        }
+        const changed = Boolean(this.base && this.base.id && this.base.id !== info.id);
+        this.info = info;
+        if (!this.base || changed) {
+          this.base = this.freshBase();
+          if (changed) {
+            this.wantCheck = true;
+            Utils.toast(`Le serveur Carnet enregistre maintenant dans ${info.fichier}`, 'info');
+          }
+        }
+        this.base.label = info.fichier;
+        this.updateUI();
+      },
+
+      async serverFetch(method, { body = null, headers = {} } = {}) {
+        const res = await fetch('api/base', {
+          method,
+          body,
+          cache: 'no-store',
+          headers: { ...headers, 'X-Carnet-Id': this.info.id }
+        });
+        const sid = res.headers.get('X-Carnet-Id');
+        if (res.status === 409 || (sid && sid !== this.info.id)) {
+          const err = new Error('Le serveur Carnet utilise un autre fichier');
+          err.code = 'identity';
+          throw err;
+        }
+        return res;
+      },
+
+      async serverError(res) {
+        let msg = `HTTP ${res.status}`;
+        try {
+          const j = await res.json();
+          if (j && j.erreur) msg = j.erreur;
+        } catch {}
+        const err = new Error(`Serveur Carnet : ${msg}`);
+        if (res.status >= 400 && res.status < 500) err.retryable = false;
+        return err;
+      },
+
+      /* ---- Accès au fichier : File System Access API ---- */
+
+      async fileStat() {
+        const file = await this.handle.getFile();
+        return { file, exists: file.size > 0, tag: `${file.lastModified}:${file.size}` };
+      },
+
+      /** Témoin partagé entre onglets : contenu du fichier après la dernière écriture. */
+      readMarker() {
+        try { return JSON.parse(localStorage.getItem(this.MARKER_KEY) || 'null'); } catch { return null; }
+      },
+
+      writeMarker() {
+        if (this.kind !== 'file' || !this.base) return;
+        try { localStorage.setItem(this.MARKER_KEY, JSON.stringify({ id: this.base.id, hash: this.base.hash })); } catch {}
+      },
+
+      /* ---- Opérations communes ---- */
+
+      /** { exists, tag } sans lire le contenu. */
+      async peekRemote() {
+        if (this.kind === 'server') {
+          const res = await this.serverFetch('HEAD');
+          if (res.status === 404) return { exists: false, tag: null };
+          if (!res.ok) throw await this.serverError(res);
+          return { exists: true, tag: res.headers.get('ETag') };
+        }
+        const st = await this.fileStat();
+        return { exists: st.exists, tag: st.tag };
+      },
+
+      /** { exists, tag, bytes } */
+      async readRemote() {
+        if (this.kind === 'server') {
+          const res = await this.serverFetch('GET');
+          if (res.status === 404) return { exists: false, tag: null };
+          if (!res.ok) throw await this.serverError(res);
+          return { exists: true, tag: res.headers.get('ETag'), bytes: new Uint8Array(await res.arrayBuffer()) };
+        }
+        const st = await this.fileStat();
+        if (!st.exists) return { exists: false, tag: st.tag };
+        return { exists: true, tag: st.tag, bytes: new Uint8Array(await st.file.arrayBuffer()) };
+      },
+
+      /** Écrit si le fichier n'a pas changé depuis le dernier échange ; sinon { conflict }. */
+      async writeRemote(bytes) {
+        if (this.kind === 'server') {
+          const headers = { 'Content-Type': 'application/x-sqlite3' };
+          if (this.base.tag) headers['If-Match'] = this.base.tag;
+          else headers['If-None-Match'] = '*';
+          const res = await this.serverFetch('PUT', { body: bytes, headers });
+          if (res.status === 412) return { conflict: true };
+          if (!res.ok) throw await this.serverError(res);
+          return { tag: res.headers.get('ETag') };
+        }
+        // Un autre onglet a écrit (la date du fichier, à la seconde près sur
+        // certains disques, ne suffit pas à le voir) : relire avant d'écrire.
+        const marker = this.readMarker();
+        if (marker && marker.id === this.base.id && marker.hash !== this.base.hash) return { conflict: true, reread: true };
+        const st = await this.fileStat();
+        if (st.tag !== this.base.tag) return { conflict: true };
+        const writable = await this.handle.createWritable();
+        try {
+          await writable.write(bytes);
+          await writable.close();
+        } catch (err) {
+          try { await writable.abort(); } catch {}
+          throw err;
+        }
+        const after = await this.fileStat();
+        // Taille inattendue : quelqu'un a écrit juste après ; forcer une relecture.
+        return { tag: after.file.size === bytes.byteLength ? after.tag : 'à relire' };
+      },
+
+      markSaved() {
+        this.lastSavedAt = new Date();
+        if (this.status !== 'invalid') this.setStatus('ok');
+        if (!this.pending) App.updateStatus(`Enregistré · ${this.timeLabel(this.lastSavedAt)}`, 'ok');
+      },
+
+      setStatus(status) {
+        if (this.status === status) return;
+        this.status = status;
+        this.updateUI();
+      },
+
+      fail(err, { quiet = false } = {}) {
+        this.failedAt = Date.now();
+        const name = err && err.name;
+        let status = 'error';
+        let msg = (err && err.message) || String(err);
+        if (this.kind === 'file') {
+          if (name === 'NotAllowedError' || name === 'SecurityError') {
+            status = 'permission';
+            msg = `L’autorisation d’écrire dans ${this.shortLabel()} est à renouveler`;
+          } else if (name === 'NotFoundError') {
+            msg = `Fichier ${this.shortLabel()} introuvable (déplacé ou supprimé ?)`;
+          } else if (name === 'NoModificationAllowedError' || name === 'InvalidModificationError') {
+            msg = `Fichier ${this.shortLabel()} verrouillé par une autre application`;
+          } else if (name === 'QuotaExceededError') {
+            msg = 'Espace disque insuffisant';
+          }
+        } else if (this.kind === 'server' && err instanceof TypeError) {
+          status = 'offline';
+          msg = 'Serveur Carnet arrêté ou injoignable';
+        }
+        const changed = this.status !== status || this.lastError !== msg;
+        this.lastError = msg;
+        this.setStatus(status);
+        App.updateStatus(status === 'permission' ? 'Copie navigateur · accès à réautoriser' : `Copie navigateur · ${this.timeLabel()}`, 'busy');
+        if (changed && !quiet) Utils.toast(`${msg} — les modifications restent enregistrées dans ce navigateur.`, 'warn');
+        console.warn('Fichier de données :', err);
+      },
+
+      setInvalid(reason, tag) {
+        const changed = this.status !== 'invalid';
+        this.lastError = `${this.shortLabel()} n’est pas une base Carnet lisible (${reason})`;
+        this.invalidTag = tag ?? null;
+        this.setStatus('invalid');
+        if (changed && this.ready) Utils.toast(`${this.lastError}. Carnet n’y écrit plus : vos modifications restent dans ce navigateur.`, 'error');
+      },
+
+      /* ---- Actions de l'utilisateur ---- */
+
+      /** Réautorise l'écriture dans le fichier lié (clic requis par le navigateur). */
+      async requestAccess() {
+        if (this.kind !== 'file' || !this.handle) return false;
+        let perm = 'denied';
+        try { perm = await this.handle.requestPermission({ mode: 'readwrite' }); } catch {}
+        if (perm !== 'granted') {
+          Utils.toast('Accès refusé : les modifications restent dans ce navigateur', 'warn');
+          return false;
+        }
+        this.status = 'ok';
+        this.lastError = '';
+        this.wantCheck = true;
+        this.updateUI();
+        if (!this.pending) Storage.saveBuffer(DB.exportBytes(), { skipAutoPush: true, keepPristine: true });
+        else this.kick({ force: true });
+        return true;
+      },
+
+      /** Attend la fin des écritures en cours (Ctrl+S). */
+      async flush() {
+        this.kick({ force: true });
+        while (this.running) await this.running;
+      },
+
+      /** Contrôle immédiat demandé dans la fenêtre « Enregistrement des données ». */
+      async checkNow() {
+        if (!this.kind) return;
+        this.requestCheck();
+        this.kick({ force: true });
+        await this.running;
+        if (this.active()) Utils.toast(`À jour avec ${this.shortLabel()}`, 'success');
+        App.refreshStorageModal();
+      },
+
+      /** Crée un nouveau fichier .sqlite (ou en remplace un) et y enregistre la base. */
+      async createFile() {
+        if (!this.supportsFiles()) return;
+        let handle;
+        try {
+          handle = await window.showSaveFilePicker({
+            id: 'carnet-donnees',
+            suggestedName: 'carnet.sqlite',
+            startIn: 'documents',
+            types: [{ description: 'Base Carnet (SQLite)', accept: { 'application/x-sqlite3': ['.sqlite', '.db', '.sqlite3'] } }]
+          });
+        } catch (err) {
+          if (err.name !== 'AbortError') Utils.toast(`Choix du fichier impossible : ${err.message}`, 'error');
+          return;
+        }
+        await this.examine(handle, { writable: true });
+      },
+
+      /** Ouvre un fichier .sqlite existant (par exemple celui d'une autre machine). */
+      async openFile() {
+        if (!this.supportsFiles()) return;
+        let handle;
+        try {
+          [handle] = await window.showOpenFilePicker({
+            id: 'carnet-donnees',
+            startIn: 'documents',
+            multiple: false,
+            types: [{ description: 'Base Carnet (SQLite)', accept: { 'application/x-sqlite3': ['.sqlite', '.db', '.sqlite3'] } }]
+          });
+        } catch (err) {
+          if (err.name !== 'AbortError') Utils.toast(`Ouverture impossible : ${err.message}`, 'error');
+          return;
+        }
+        await this.examine(handle, { writable: false });
+      },
+
+      /** Lit le fichier choisi et propose quoi faire s'il contient déjà une base. */
+      async examine(handle, { writable }) {
+        let file;
+        try {
+          file = await handle.getFile();
+        } catch (err) {
+          Utils.toast(`Lecture de ${handle.name} impossible : ${err.message}`, 'error');
+          return;
+        }
+        App.flushEditor();
+        await Storage.flushSave();
+        let info = null;
+        let bytes = null;
+        if (file.size > 0) {
+          bytes = new Uint8Array(await file.arrayBuffer());
+          info = DB.inspectBytes(bytes);
+          if (!info.ok) {
+            Utils.toast(`${handle.name} n’est pas une base Carnet (${info.error}) : choisissez un autre fichier.`, 'error');
+            return;
+          }
+          if (await WebDAV.sha256Hex(bytes) === await WebDAV.sha256Hex(DB.exportBytes())) info.same = true;
+        }
+        this.adoptCtx = { handle, writable };
+        if (!bytes && writable) {
+          await this.resolveAdopt('local');
+          return;
+        }
+        App.openAdoptFileModal(handle.name, info, { empty: !bytes, pristine: Storage.isPristine() });
+      },
+
+      /**
+       * Choix de l'utilisateur pour le fichier examiné (clic : permet de
+       * demander l'autorisation d'écrire) :
+       * 'file' = ouvrir son contenu, 'merge' = fusionner, 'local' = y écrire la base actuelle.
+       */
+      async resolveAdopt(choice) {
+        const ctx = this.adoptCtx;
+        if (!ctx) return;
+        const { handle } = ctx;
+        let perm = 'denied';
+        try {
+          perm = await handle.queryPermission({ mode: 'readwrite' });
+          if (perm !== 'granted') perm = await handle.requestPermission({ mode: 'readwrite' });
+        } catch {}
+        if (perm !== 'granted') {
+          Utils.toast(`Carnet n’a pas l’autorisation d’écrire dans ${handle.name}`, 'warn');
+          return;
+        }
+        this.adoptCtx = null;
+        App.closeModal('adopt');
+        let file;
+        try {
+          file = await handle.getFile();
+        } catch (err) {
+          Utils.toast(`Lecture de ${handle.name} impossible : ${err.message}`, 'error');
+          return;
+        }
+        const tag = `${file.lastModified}:${file.size}`;
+        const bytes = file.size > 0 ? new Uint8Array(await file.arrayBuffer()) : null;
+        if (bytes && !DB.inspectBytes(bytes).ok) {
+          Utils.toast(`${handle.name} n’est pas une base Carnet`, 'error');
+          return;
+        }
+        const fileHash = bytes ? await WebDAV.sha256Hex(bytes) : null;
+        App.flushEditor();
+        await Storage.flushSave();
+        const local = DB.exportBytes();
+        if (!bytes || choice === 'local') {
+          if (bytes) {
+            // Contenu remplacé : il reste dans les sauvegardes automatiques.
+            try { await Backups.create(bytes, `Ancien contenu de ${handle.name}`); } catch {}
+          }
+          await this.attach(handle, { hash: fileHash, tag });
+          Storage.saveBuffer(DB.exportBytes(), { skipAutoPush: true, keepPristine: true });
+          Utils.toast(`Les données sont maintenant enregistrées dans ${handle.name}`, 'success');
+        } else if (choice === 'file') {
+          await this.attach(handle, { hash: fileHash, tag, syncedAt: Utils.nowIso() });
+          const saving = DB.loadFromUint8(bytes, { skipAutoPush: true });
+          // Autre base : la prochaine synchro WebDAV demandera quoi faire.
+          WebDAV.resetSyncBaseline();
+          App.state.activeNoteId = null;
+          App.navigate('dashboard');
+          try { await Backups.create(local, `Avant ouverture de ${handle.name}`); } catch {}
+          await saving;
+          Utils.toast(`${handle.name} ouvert ; l’ancienne base de ce navigateur est dans Réglages → Sauvegardes`, 'success');
+        } else {
+          const res = DB.smartMergeBytes(DB.exportBytes(), bytes, null, WebDAV.config?.deviceName || 'Navigateur', 'Fichier');
+          await this.attach(handle, { hash: fileHash, tag });
+          const saving = DB.loadFromUint8(res.bytes);
+          App.afterDatabaseReplaced();
+          try { await Backups.create(local, `Avant fusion avec ${handle.name}`); } catch {}
+          await saving;
+          const copies = res.stats.conflictCopies;
+          Utils.toast(`Bases fusionnées dans ${handle.name}${copies ? ` (${copies} copie(s) de conflit)` : ''}`, 'success');
+        }
+        App.refreshStorageModal();
+      },
+
+      async attach(handle, { hash = null, tag = null, syncedAt = null } = {}) {
+        const id = Utils.uuid();
+        await Storage.putItem(this.HANDLE_KEY, { handle, id, name: handle.name, attachedAt: Utils.nowIso() });
+        this.kind = 'file';
+        this.handle = handle;
+        this.fileId = id;
+        this.info = null;
+        this.status = 'ok';
+        this.lastError = '';
+        this.pending = null;
+        this.pendingRemote = null;
+        this.wantCheck = false;
+        this.forceRead = false;
+        this.base = { kind: 'file', id, label: handle.name, hash, tag, syncedAt };
+        this.writeMarker();
+        this.ready = true;
+        this.startWatching();
+        this.updateUI();
+      },
+
+      /** Revient au mode « navigateur seul » (le fichier reste sur le disque, figé). */
+      async detach() {
+        if (this.kind !== 'file') return;
+        const name = this.shortLabel();
+        try { await Storage.deleteItem(this.HANDLE_KEY); } catch {}
+        this.kind = null;
+        this.handle = null;
+        this.fileId = null;
+        this.base = null;
+        this.status = 'none';
+        this.pending = null;
+        this.pendingRemote = null;
+        this.wantCheck = false;
+        this.stopWatching();
+        Storage.saveBuffer(DB.exportBytes(), { skipAutoPush: true, keepPristine: true });
+        this.updateUI();
+        App.refreshStorageModal();
+        Utils.toast(`${name} n’est plus utilisé : les données restent dans ce navigateur`, 'info');
+      },
+
+      /** Fichier illisible : le remplacer par la base actuelle (choix explicite). */
+      overwriteInvalid() {
+        if (this.status !== 'invalid') return;
+        this.base = { ...this.base, hash: null, tag: this.invalidTag };
+        this.writeMarker();
+        this.status = 'ok';
+        this.lastError = '';
+        Storage.saveBuffer(DB.exportBytes(), { skipAutoPush: true, keepPristine: true });
+        this.updateUI();
+        App.refreshStorageModal();
+      },
+
+      /** Navigateur seul : demander une seule fois que les données ne soient pas évincées. */
+      askPersistence() {
+        try {
+          if (!navigator.storage || typeof navigator.storage.persist !== 'function') return;
+          if (localStorage.getItem('pkm_persist_asked_v1')) return;
+          localStorage.setItem('pkm_persist_asked_v1', '1');
+          navigator.storage.persisted().then(p => p || navigator.storage.persist()).catch(() => {});
+        } catch {}
+      },
+
+      updateUI() {
+        const card = document.getElementById('sidebar-storage-card');
+        if (!card) return;
+        const name = this.shortLabel();
+        let text;
+        let tip;
+        let tone;
+        switch (this.kind ? this.status : 'none') {
+          case 'none':
+            text = 'Navigateur uniquement';
+            tip = 'Données gardées dans le stockage de ce navigateur. Cliquer pour les enregistrer dans un fichier.';
+            tone = 'neutral';
+            break;
+          case 'permission':
+            text = `Réautoriser ${name}`;
+            tip = 'Cliquer pour autoriser Carnet à écrire de nouveau dans le fichier.';
+            tone = 'warn';
+            break;
+          case 'offline':
+            text = 'Serveur Carnet arrêté';
+            tip = 'serveur.py ne répond pas : relancez-le. Les modifications sont gardées dans ce navigateur.';
+            tone = 'warn';
+            break;
+          case 'error':
+            text = name;
+            tip = this.lastError;
+            tone = 'error';
+            break;
+          case 'invalid':
+            text = `${name} illisible`;
+            tip = this.lastError;
+            tone = 'error';
+            break;
+          default:
+            text = name;
+            tip = `Enregistré dans ${this.label()}`;
+            tone = 'ok';
+        }
+        document.getElementById('storage-title').textContent = text;
+        document.getElementById('storage-icon').innerHTML = this.kind === 'server' ? Icons.server : this.kind === 'file' ? Icons.disk : Icons.browser;
+        card.title = tip;
+        card.dataset.tone = tone;
       }
     };
 
@@ -1328,7 +2297,9 @@
       instance: null,
       hasFts5: false,
 
-      async init(existingBuffer = null) {
+      /** Charge le moteur SQLite (une seule fois). */
+      async loadEngine() {
+        if (this.SQL) return;
         if (typeof initSqlJs !== 'function' || typeof window.SQL_WASM_BASE64 !== 'string') {
           throw new Error('Impossible de charger sql.js : fichiers vendor/sql.js/ manquants à côté de index.html.');
         }
@@ -1336,6 +2307,34 @@
         const wasmBinary = Uint8Array.from(atob(window.SQL_WASM_BASE64), c => c.charCodeAt(0));
         delete window.SQL_WASM_BASE64;
         this.SQL = await initSqlJs({ wasmBinary });
+      },
+
+      /**
+       * Examine une base sans l'ouvrir dans l'application : { ok, error } ou
+       * { ok, notes, tasks, updatedAt } (fichier choisi, version du serveur…).
+       */
+      inspectBytes(bytes) {
+        if (!WebDAV.isValidSqlite(bytes)) return { ok: false, error: 'en-tête SQLite 3 absent' };
+        let db = null;
+        try {
+          db = new this.SQL.Database(bytes);
+          this.assertCarnetSchema(db);
+          const one = (sql) => this.allOn(db, sql)[0] || {};
+          return {
+            ok: true,
+            notes: one('SELECT COUNT(*) AS n FROM notes').n || 0,
+            tasks: one('SELECT COUNT(*) AS n FROM tasks').n || 0,
+            updatedAt: one('SELECT MAX(updated_at) AS m FROM notes').m || null
+          };
+        } catch (err) {
+          return { ok: false, error: String(err.message || err).replace(/^ce n'est pas une base Carnet \((.*)\)\.$/, '$1') };
+        } finally {
+          try { db?.close(); } catch {}
+        }
+      },
+
+      async init(existingBuffer = null) {
+        await this.loadEngine();
 
         if (existingBuffer && existingBuffer.byteLength > 0) {
           const db = new this.SQL.Database(new Uint8Array(existingBuffer));
@@ -2560,7 +3559,7 @@
        *   depuis la dernière synchro afin de ne jamais perdre une ligne de texte
        * - Reconstruit proprement FTS5, links, note_tags et tâches Markdown.
        */
-      smartMergeBytes(localBytes, remoteBytes, lastSyncedAt = null, deviceName = 'Local') {
+      smartMergeBytes(localBytes, remoteBytes, lastSyncedAt = null, deviceName = 'Local', remoteName = 'Distant') {
         const loc = new this.SQL.Database(localBytes);
         const rem = new this.SQL.Database(remoteBytes);
         const merged = new this.SQL.Database();
@@ -2677,7 +3676,7 @@
                 // Conflit d'édition concurrente : garder le plus récent et dupliquer l'autre
                 const winner = ln.updated_at >= rn.updated_at ? ln : rn;
                 const loser = winner === ln ? rn : ln;
-                const loserOrigin = winner === ln ? 'Distant' : deviceName;
+                const loserOrigin = winner === ln ? remoteName : deviceName;
                 const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
                 notesToInsert.push(winner);
                 if (existingConflictCopies.has(`${loser.title}\u0000${loser.content}`)) return;
@@ -4605,7 +5604,14 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         try {
           this.syncThemeButton();
           saved = await Storage.loadBuffer();
-          await DB.init(saved);
+          await DB.loadEngine();
+          // Fichier de données (serveur.py ou fichier lié) : il fait foi ; la copie
+          // du navigateur ne sert que s'il est inaccessible ou en retard sur elle.
+          document.getElementById('boot-status').textContent = 'Lecture du fichier de données';
+          const start = await Primary.prepare(saved);
+          saved = start.bytes;
+          await DB.init(start.bytes);
+          if (start.fromPrimary) await Storage.saveBuffer(DB.exportBytes(), { skipAutoPush: true });
           DB.all('SELECT id FROM folders WHERE depth <= 2').forEach(f => this.state.expandedFolders.add(f.id));
           WebDAV.init();
           this.bindGlobalEvents();
@@ -4619,6 +5625,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
           history.replaceState(this.routeState(), '', this.routeHash(this.routeState()));
           Reminders.start();
           this.registerServiceWorker();
+          Primary.start(start);
 
           // Synchronisation automatique au démarrage si WebDAV configuré
           if (WebDAV.isConfigured() && WebDAV.config.syncOnStartup) {
@@ -4670,6 +5677,10 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
             }
             this.flushEditor();
             this.pendingEditorSave = null;
+            const check = DB.inspectBytes(uint8);
+            if (!check.ok) throw new Error(`ce n’est pas une base Carnet (${check.error}).`);
+            await Storage.flushSave();
+            try { await Backups.create(DB.exportBytes(), `Avant import de ${file.name}`); } catch {}
             await DB.loadFromUint8(uint8);
             // Ne pas écraser silencieusement le fichier WebDAV partagé avec la base importée.
             WebDAV.resetSyncBaseline();
@@ -4714,8 +5725,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
             if (DB.instance) {
               this.flushEditor();
               Storage.cancelScheduledSave();
-              Storage.saveBuffer(DB.exportBytes());
-              Utils.toast('Base SQLite enregistrée', 'success');
+              this.saveNow();
             }
           } else if (e.key === 'Escape') {
             if (Editor.acOpen()) { Editor.closeAc(); return; }
@@ -4756,6 +5766,7 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         window.addEventListener('pagehide', flushAll);
         document.addEventListener('visibilitychange', () => {
           if (document.visibilityState === 'hidden') flushAll();
+          else Primary.requestCheck();
         });
 
         cmdInput.addEventListener('keydown', (e) => {
@@ -7243,9 +8254,14 @@ Penser à activer un mot de passe d'application dédié dans Nextcloud / kDrive 
         Utils.toast('Note supprimée', 'info');
       },
 
-      replaceDatabase(kind) {
+      async replaceDatabase(kind) {
+        this.flushEditor();
         this.pendingEditorSave = null;
         this.pendingTitleNoteId = null;
+        // La base remplacée (et, en mode fichier, le contenu du fichier) reste
+        // récupérable dans les sauvegardes automatiques.
+        await Storage.flushSave({ skipAutoPush: true });
+        try { await Backups.create(DB.exportBytes(), kind === 'demo' ? 'Avant réinitialisation (démo)' : 'Avant création d’une base vide'); } catch {}
         if (kind === 'demo') DB.resetDemo();
         else DB.createEmpty();
         this.state.activeNoteId = null;
@@ -7974,6 +8990,7 @@ respond @options 204`
           { label: 'Synchroniser WebDAV maintenant', hint: 'Ctrl+Maj+S', action: () => WebDAV.triggerQuickSync() },
           { label: 'Paramètres WebDAV & diagnostic CORS', hint: 'WebDAV', action: () => this.openWebDavModal() },
           { label: 'Réglages (rappels, sauvegardes, affichage)', hint: 'Réglages', action: () => this.openSettingsModal() },
+          { label: 'Enregistrement des données (fichier sur le disque, serveur local)', hint: 'Stockage', action: () => this.openStorageModal() },
           { label: 'Aller au Tableau de bord', hint: 'Ctrl+H', action: () => this.navigate('dashboard') },
           { label: 'Ouvrir la Gestion des tâches', hint: 'Ctrl+T', action: () => this.navigate('tasks') },
           { label: "Ouvrir l'Échéancier", hint: 'Ctrl+E', action: () => this.navigate('schedule') },
@@ -8046,9 +9063,22 @@ respond @options 204`
         const btn = 'px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 font-medium transition-colors';
         const h = (t) => `<h3 class="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">${t}</h3>`;
         const remindersOk = Reminders.supported();
+        const where = Primary.kind === 'server'
+          ? `Serveur local : <code class="storage-path font-mono text-[11px]">${Utils.esc(Primary.label())}</code>`
+          : Primary.kind === 'file'
+            ? `Fichier <code class="storage-path font-mono text-[11px]">${Utils.esc(Primary.shortLabel())}</code>`
+            : 'Navigateur uniquement (IndexedDB)';
         this.openModal('Réglages', `
           <div class="space-y-5">
             <section class="space-y-2">
+              ${h('Enregistrement des données')}
+              <div class="flex items-center justify-between gap-3">
+                <span class="min-w-0 text-zinc-700 dark:text-zinc-300">${where}</span>
+                <button type="button" onclick="App.closeModal(); App.openStorageModal()" class="${btn} shrink-0">Modifier…</button>
+              </div>
+            </section>
+
+            <section class="space-y-2 pt-4 border-t border-zinc-200/80 dark:border-zinc-800">
               ${h('Affichage')}
               <label class="flex items-center justify-between gap-3">
                 <span class="text-zinc-700 dark:text-zinc-300">Largeur du texte des notes</span>
@@ -8098,7 +9128,7 @@ respond @options 204`
                 <input id="set-backup-webdav" type="checkbox" ${Prefs.get('backupWebdav') ? 'checked' : ''} class="w-4 h-4 rounded accent-zinc-900 dark:accent-zinc-100">
               </label>
               <div class="flex items-center justify-between">
-                <span class="text-[11px] text-zinc-500">Copies stockées dans ce navigateur (IndexedDB).</span>
+                <span class="text-[11px] text-zinc-500">Copies rangées dans ce navigateur (IndexedDB)${Primary.kind === 'server' ? ' ; serveur.py en garde aussi à côté du fichier' : ''}.</span>
                 <button type="button" onclick="App.createBackupNow()" class="${btn}">Sauvegarder maintenant</button>
               </div>
               <div id="set-backup-list" class="space-y-1 max-h-48 overflow-y-auto text-xs"><p class="text-zinc-400">Chargement…</p></div>
@@ -8510,7 +9540,181 @@ respond @options 204`
       },
 
       /* =======================================================================
-         EXPORTS (.sqlite, .ics, .md) & FILE SYSTEM ACCESS API
+         ENREGISTREMENT DES DONNÉES : fichier sur le disque, serveur local, navigateur
+         ======================================================================= */
+      onStorageCardClick() {
+        if (Primary.kind === 'file' && Primary.status === 'permission') Primary.requestAccess();
+        else this.openStorageModal();
+      },
+
+      refreshStorageModal() {
+        if (this.state.modalKind === 'storage') this.openStorageModal();
+      },
+
+      /** Base remplacée sous l'interface (fichier rechargé ou fusionné) : rafraîchir l'affichage. */
+      afterDatabaseReplaced() {
+        if (this.state.activeNoteId && !DB.get('SELECT id FROM notes WHERE id = ?', [this.state.activeNoteId])) {
+          this.state.activeNoteId = null;
+          if (this.state.view === 'note') this.state.view = 'dashboard';
+        }
+        this.renderAll();
+      },
+
+      /** Ctrl+S : enregistre tout de suite et dit où. */
+      async saveNow() {
+        await Storage.saveBuffer(DB.exportBytes());
+        if (!Primary.kind) {
+          Utils.toast('Base enregistrée dans ce navigateur', 'success');
+          return;
+        }
+        await Primary.flush();
+        if (Primary.active()) Utils.toast(`Base enregistrée dans ${Primary.shortLabel()}`, 'success');
+        else Utils.toast(`${Primary.lastError || 'Fichier de données inaccessible'} — base gardée dans ce navigateur`, 'warn');
+      },
+
+      openStorageModal() {
+        const P = Primary;
+        const btn = 'px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 font-medium transition-colors';
+        const btnMain = 'px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-900 font-medium transition-colors';
+        const h = (t) => `<h3 class="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">${t}</h3>`;
+        const code = (t) => `<code class="storage-path font-mono text-[11px] px-1 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800">${Utils.esc(t)}</code>`;
+        const strong = (t) => `<span class="font-medium text-zinc-800 dark:text-zinc-200">${t}</span>`;
+        const saved = P.lastSavedAt ? ` Dernier enregistrement à ${P.timeLabel(P.lastSavedAt)}.` : '';
+        const statusLine = {
+          ok: `<span class="text-emerald-700 dark:text-emerald-400">À jour.</span>${saved}`,
+          saving: 'Enregistrement en cours…',
+          permission: '<span class="text-amber-600 dark:text-amber-400">Le navigateur demande de réautoriser l’écriture dans ce fichier</span> (après chaque redémarrage, sauf si vous choisissez de l’autoriser à chaque visite). Les modifications faites entre-temps sont gardées dans ce navigateur.',
+          offline: `<span class="text-amber-600 dark:text-amber-400">${Utils.esc(P.lastError)}.</span> Relancez serveur.py : les modifications faites entre-temps sont gardées dans ce navigateur et seront écrites dès son retour.`,
+          error: `<span class="text-rose-600 dark:text-rose-400">${Utils.esc(P.lastError)}.</span> Les modifications restent dans ce navigateur.`,
+          invalid: `<span class="text-rose-600 dark:text-rose-400">${Utils.esc(P.lastError)}.</span> Carnet n’y écrit plus pour ne pas l’abîmer ; vos modifications restent dans ce navigateur.`
+        }[P.status] || '';
+        const block = (icon, title, lines, buttons) => `
+          <div class="flex items-start gap-3">
+            <span class="mt-0.5 text-zinc-500 dark:text-zinc-400 shrink-0">${icon}</span>
+            <div class="min-w-0 space-y-1.5">
+              <p class="font-medium text-zinc-900 dark:text-zinc-100">${title}</p>
+              ${lines.filter(Boolean).map(l => `<p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">${l}</p>`).join('')}
+            </div>
+          </div>
+          ${buttons.filter(Boolean).length ? `<div class="flex flex-wrap gap-2 pt-1">${buttons.filter(Boolean).join('')}</div>` : ''}`;
+
+        let current;
+        if (P.kind === 'server') {
+          const info = P.info || {};
+          const keep = info.sauvegardes_gardees ? ` (${info.sauvegarde_minutes ? `au plus une toutes les ${info.sauvegarde_minutes} min, ` : ''}${info.sauvegardes_gardees} dernières gardées)` : '';
+          current = block(Icons.server, 'Serveur local Carnet (serveur.py)', [
+            `Fichier : ${code(P.label())}`,
+            info.sauvegardes ? `Copies de sécurité : ${code(info.sauvegardes)}${keep}` : '',
+            `<span class="text-xs">${statusLine}</span>`
+          ], [
+            `<button type="button" onclick="Primary.checkNow()" class="${btn}">Vérifier maintenant</button>`,
+            P.status === 'invalid' ? `<button type="button" onclick="Primary.overwriteInvalid()" class="${btn}">Remplacer le fichier par la base actuelle</button>` : ''
+          ]);
+        } else if (P.kind === 'file') {
+          current = block(Icons.disk, `Fichier ${Utils.esc(P.shortLabel())}`, [
+            'Fichier choisi sur cet ordinateur : chaque modification y est écrite.',
+            `<span class="text-xs">${statusLine}</span>`
+          ], [
+            P.status === 'permission' ? `<button type="button" onclick="Primary.requestAccess().then(() => App.refreshStorageModal())" class="${btnMain}">Autoriser l’écriture</button>` : '',
+            P.status === 'invalid' ? `<button type="button" onclick="Primary.overwriteInvalid()" class="${btn}">Remplacer le fichier par la base actuelle</button>` : '',
+            P.status !== 'permission' ? `<button type="button" onclick="Primary.checkNow()" class="${btn}">Vérifier maintenant</button>` : '',
+            `<button type="button" onclick="Primary.createFile()" class="${btn}">Nouveau fichier…</button>`,
+            `<button type="button" onclick="Primary.openFile()" class="${btn}">Ouvrir un autre fichier…</button>`,
+            `<button type="button" onclick="Primary.detach()" class="${btn}">Ne plus utiliser ce fichier</button>`
+          ]);
+        } else {
+          current = block(Icons.browser, 'Navigateur uniquement', [
+            'Les notes sont gardées dans le stockage interne de ce navigateur (IndexedDB) : invisibles dans vos dossiers, propres à ce navigateur et perdues si vous effacez les données du site.'
+          ], P.supportsFiles() ? [
+            `<button type="button" onclick="Primary.createFile()" class="${btnMain}">Enregistrer dans un fichier…</button>`,
+            `<button type="button" onclick="Primary.openFile()" class="${btn}">Ouvrir un fichier existant…</button>`
+          ] : []);
+          if (!P.supportsFiles()) {
+            current += `<p class="text-xs leading-relaxed text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-zinc-800 border border-amber-200 dark:border-amber-900 rounded-lg p-2.5">Ce navigateur ne permet pas à une page d’écrire directement dans un fichier (possible avec Chrome, Edge ou Opera sur ordinateur). Utilisez le serveur local décrit ci-dessous : il fonctionne avec tous les navigateurs.</p>`;
+          }
+        }
+
+        this.openModal('Enregistrement des données', `
+          <div class="space-y-5">
+            <section class="space-y-2">
+              ${h('Où sont vos notes ?')}
+              ${current}
+            </section>
+
+            <section class="space-y-2 pt-4 border-t border-zinc-200/80 dark:border-zinc-800">
+              ${h('Les façons d’enregistrer')}
+              <div class="space-y-2 text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                <p>${strong('Fichier choisi')} (Chrome, Edge, Opera sur ordinateur) : « Enregistrer dans un fichier… », puis chaque modification y est écrite. Placé dans un dossier synchronisé (Nextcloud, Dropbox, OneDrive…), il suit vos différentes machines.</p>
+                <p>${strong('Serveur local')} (tous les navigateurs) : dans le dossier de Carnet, lancez ${code('python3 serveur.py')} (sous Windows, double-cliquez sur ${code('lancer-carnet.bat')}) et ouvrez l’adresse affichée, ${code('http://127.0.0.1:8765')}. Les notes sont écrites dans ${code('Documents/Carnet/carnet.sqlite')}, avec des copies de sécurité à côté ; l’option ${code('--fichier')} choisit un autre emplacement.</p>
+                <p>Chaque adresse a son propre stockage : pour reprendre des notes saisies en ouvrant ${code('index.html')} directement, exportez la base depuis l’ancienne page (« Exporter .sqlite ») puis importez-la ici.</p>
+              </div>
+            </section>
+
+            <section class="space-y-2 pt-4 border-t border-zinc-200/80 dark:border-zinc-800">
+              ${h('Copie de secours dans ce navigateur')}
+              <p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">${P.kind
+                ? 'Une copie de la base reste dans ce navigateur : Carnet démarre même si le fichier est momentanément inaccessible, puis y écrit les modifications faites entre-temps. Si le fichier a été modifié ailleurs, les deux versions sont fusionnées sans rien perdre.'
+                : 'IndexedDB est ici le seul enregistrement : pensez à exporter la base de temps en temps.'} Les sauvegardes automatiques (Réglages) y sont aussi rangées.</p>
+              <p id="storage-persist" class="text-xs text-zinc-500"></p>
+            </section>
+          </div>
+        `, { wide: true, kind: 'storage' });
+
+        if (navigator.storage && typeof navigator.storage.persisted === 'function') {
+          navigator.storage.persisted().then((persisted) => {
+            const el = document.getElementById('storage-persist');
+            if (el) {
+              el.textContent = persisted
+                ? 'Stockage du navigateur marqué « persistant » : il ne sera pas effacé pour libérer de la place.'
+                : 'Stockage du navigateur non persistant : le navigateur peut l’effacer s’il manque de place.';
+            }
+          }).catch(() => {});
+        }
+      },
+
+      /** Fichier choisi qui contient déjà une base (ou ouvert en lecture seule) : que faire ? */
+      openAdoptFileModal(name, info, { empty = false, pristine = false } = {}) {
+        const btn = 'px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200';
+        const btnMain = 'px-3.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 text-white font-medium';
+        const choice = (key, title, text) => `
+          <button type="button" onclick="Primary.resolveAdopt('${key}')" class="w-full text-left p-3 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors">
+            <span class="block font-medium text-zinc-900 dark:text-zinc-100">${title}</span>
+            <span class="block text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">${text}</span>
+          </button>`;
+        const localNotes = DB.get('SELECT COUNT(*) AS n FROM notes')?.n || 0;
+        const fileName = Utils.esc(name);
+        const desc = info && info.ok
+          ? `${info.notes} note(s), ${info.tasks} tâche(s)${info.updatedAt ? `, dernière modification le ${Utils.esc(Utils.formatDateTimeFr(info.updatedAt))}` : ''}`
+          : '';
+        let body;
+        if (empty) {
+          body = `<p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">${fileName} est vide : Carnet va y enregistrer la base actuelle (${localNotes} note(s)) puis y écrire chaque modification.</p>
+            <div class="flex justify-end gap-2 pt-2">
+              <button type="button" onclick="App.closeModal()" class="${btn}">Annuler</button>
+              <button type="button" onclick="Primary.resolveAdopt('local')" class="${btnMain}">Utiliser ce fichier</button>
+            </div>`;
+        } else if (info.same || pristine) {
+          body = `<p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">${fileName} contient une base Carnet (${desc}). Carnet va l’ouvrir puis y écrire chaque modification.</p>
+            <div class="flex justify-end gap-2 pt-2">
+              <button type="button" onclick="App.closeModal()" class="${btn}">Annuler</button>
+              <button type="button" onclick="Primary.resolveAdopt('file')" class="${btnMain}">Utiliser ce fichier</button>
+            </div>`;
+        } else {
+          body = `<div class="space-y-3">
+              <p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">${fileName} contient une base Carnet (${desc}). La base de ce navigateur compte ${localNotes} note(s). Que faire ?</p>
+              ${choice('file', 'Ouvrir le contenu du fichier', 'La base de ce navigateur est mise de côté dans les sauvegardes automatiques.')}
+              ${choice('merge', 'Fusionner les deux bases', 'Notes et tâches des deux côtés ; une copie de conflit est créée pour une note différente dans les deux.')}
+              ${choice('local', 'Remplacer le fichier par la base de ce navigateur', 'L’ancien contenu du fichier est gardé dans les sauvegardes automatiques.')}
+              <div class="flex justify-end pt-1">
+                <button type="button" onclick="App.closeModal()" class="${btn}">Annuler</button>
+              </div>
+            </div>`;
+        }
+        this.openModal(`Utiliser ${name}`, body, { kind: 'adopt' });
+      },
+
+      /* =======================================================================
+         EXPORTS (.sqlite, .ics, .md)
          ======================================================================= */
       exportSqlite() {
         if (!DB.instance) return;
@@ -8518,24 +9722,6 @@ respond @options 204`
         const data = DB.exportBytes();
         Storage.downloadBlob(new Blob([data], { type: 'application/x-sqlite3' }), 'carnet.sqlite');
         Utils.toast('Fichier carnet.sqlite exporté', 'success');
-      },
-
-      async linkLocalSqliteFile() {
-        if (!window.showSaveFilePicker) {
-          Utils.toast('File System Access API non supportée par ce navigateur — utilisez Exporter .sqlite', 'warn');
-          return;
-        }
-        try {
-          Storage.fileHandle = await window.showSaveFilePicker({
-            suggestedName: 'carnet.sqlite',
-            types: [{ description: 'Base SQLite', accept: { 'application/x-sqlite3': ['.sqlite', '.db'] } }]
-          });
-          await Storage.writeToLinkedFile(DB.exportBytes());
-          document.getElementById('btn-link-fs').textContent = `Lié : ${Storage.fileHandle.name}`;
-          Utils.toast(`Synchronisé avec ${Storage.fileHandle.name}`, 'success');
-        } catch (err) {
-          if (err.name !== 'AbortError') Utils.toast(err.message, 'error');
-        }
       },
 
       exportNoteMd(noteId) {
@@ -8601,6 +9787,7 @@ respond @options 204`
     window.DB = DB;
     window.WebDAV = WebDAV;
     window.Utils = Utils;
+    window.Primary = Primary;
     document.addEventListener('DOMContentLoaded', () => App.boot());
   })();
   </script>

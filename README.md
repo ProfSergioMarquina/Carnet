@@ -3,7 +3,9 @@
 Carnet est une application de prise de notes et de gestion de tâches qui
 fonctionne entièrement dans le navigateur, en un seul fichier (`index.html`) :
 
-- base **SQLite** locale (sql.js / WebAssembly), sauvegardée automatiquement dans IndexedDB ;
+- base **SQLite** (sql.js / WebAssembly) enregistrée dans un **fichier `.sqlite`
+  de votre disque**, choisi depuis le navigateur ou tenu par le petit serveur
+  local `serveur.py`, avec une copie de secours dans le navigateur ;
 - notes Markdown avec `[[WikiLinks]]`, `#étiquettes`, rétroliens et révisions ;
 - dossiers sur 4 niveaux, tâches, sous-tâches, récurrences et échéancier (export `.ics`) ;
 - synchronisation **WebDAV** entre plusieurs machines (ETag / If-Match, fusion
@@ -11,16 +13,156 @@ fonctionne entièrement dans le navigateur, en un seul fichier (`index.html`) :
 
 ## Utilisation
 
-Ouvrir `index.html` dans un navigateur récent (double-clic, `file://`), ou
-déposer le fichier **avec les dossiers `vendor/` et `icons/`** (et
-`manifest.webmanifest`, `sw.js` pour l'installation) sur un serveur web ou WebDAV.
-L'application ne fait aucune requête vers Internet : seule la synchronisation
-WebDAV, si vous la configurez, contacte votre serveur.
+Trois façons d'utiliser Carnet, selon l'endroit où vous voulez garder vos notes
+(détails dans [Enregistrement des données](#enregistrement-des-données)) :
+
+1. **Serveur local**, avec tous les navigateurs : double-cliquer sur
+   `lancer-carnet.bat` (Windows) ou `lancer-carnet.command` (macOS), ou lancer
+   `python3 serveur.py` (Linux, ou tout système avec Python 3.7 ou plus).
+   Le navigateur s'ouvre sur `http://127.0.0.1:8765/` et les notes sont
+   écrites dans `Documents/Carnet/carnet.sqlite`.
+2. **Fichier choisi**, avec Chrome, Edge, Opera ou Brave sur ordinateur :
+   ouvrir `index.html` (double-clic), cliquer sur la carte « Navigateur
+   uniquement » en bas à gauche, puis sur « Enregistrer dans un fichier… ».
+3. **Navigateur seul** : ouvrir `index.html` sans rien faire d'autre. Les
+   notes restent dans le stockage interne du navigateur, comme auparavant.
+
+Carnet peut aussi être déposé sur un serveur web ou WebDAV : `index.html`
+**avec les dossiers `vendor/` et `icons/`** (et `manifest.webmanifest`,
+`sw.js` pour l'installation). Il fonctionne alors comme en ouvrant
+`index.html` (fichier choisi ou navigateur seul). L'application ne fait aucune
+requête vers Internet : seule la synchronisation WebDAV, si vous la
+configurez, contacte votre serveur.
 
 Pour la synchronisation, le serveur WebDAV doit autoriser le CORS
 (`GET, HEAD, PUT, PROPFIND, OPTIONS`) et exposer `ETag` et `Last-Modified` ;
 des exemples Nginx, Apache et Caddy se trouvent dans la fenêtre des paramètres
 WebDAV.
+
+## Enregistrement des données
+
+La carte en bas à gauche de la barre latérale indique où sont enregistrées
+les notes (« Navigateur uniquement », nom du fichier, « Serveur Carnet
+arrêté »…) ; un clic ouvre la fenêtre *Enregistrement des données*, aussi
+accessible depuis *Réglages* et la palette de commandes (Ctrl+K).
+
+| Mode | Navigateurs | Où sont les notes |
+| --- | --- | --- |
+| Serveur local (`serveur.py`) | tous | un fichier `.sqlite`, par défaut `Documents/Carnet/carnet.sqlite` |
+| Fichier choisi | Chrome, Edge, Opera, Brave… sur ordinateur | le fichier `.sqlite` que vous choisissez |
+| Navigateur seul | tous | le stockage interne du navigateur (IndexedDB) |
+
+Dans les deux premiers modes, le fichier fait foi. C'est une base SQLite
+ordinaire, que vous pouvez copier, sauvegarder ou ouvrir avec un autre outil
+SQLite. Chaque modification y est écrite automatiquement, une fraction de
+seconde après la frappe. Le navigateur en garde une copie de secours : Carnet
+démarre sans attendre et reste utilisable si le fichier est momentanément
+inaccessible. Les modifications faites entre-temps y sont écrites dès qu'il
+redevient accessible.
+
+**Modifications faites ailleurs.** Avant chaque écriture, Carnet vérifie que
+le fichier n'a pas changé depuis sa dernière lecture (empreinte, ou date et
+taille). Il regarde aussi s'il a changé toutes les 15 secondes et au retour
+sur l'onglet. Si le fichier a été modifié par un autre onglet, une autre
+machine (dossier synchronisé Nextcloud, Dropbox, OneDrive, Syncthing…) ou un
+autre programme :
+
+- sans modification locale depuis, la nouvelle version est simplement chargée ;
+- sinon, les deux versions sont fusionnées comme pour la synchronisation
+  WebDAV (copie de conflit pour une note modifiée des deux côtés). La version
+  locale d'avant la fusion est gardée dans les sauvegardes automatiques
+  (*Réglages → Sauvegardes*).
+
+Un fichier qui n'est plus une base SQLite lisible n'est jamais écrasé
+automatiquement : la carte passe au rouge et la fenêtre propose de le
+remplacer par la base actuelle.
+
+### Serveur local (`serveur.py`)
+
+`serveur.py` n'utilise que la bibliothèque standard de Python (3.7 ou plus) :
+rien à installer. Il sert l'application et lit ou écrit le fichier de notes
+pour le navigateur. Laissez sa fenêtre ouverte pendant l'utilisation. Si elle
+est fermée, la carte affiche « Serveur Carnet arrêté » : les modifications
+sont gardées dans le navigateur et écrites quand le serveur est relancé (la
+page reste utilisable hors ligne grâce au service worker).
+
+- **Écriture sûre** : fichier temporaire, puis remplacement atomique. Une
+  coupure pendant l'écriture ne laisse jamais un fichier à moitié écrit.
+- **Copies de sécurité** dans le dossier `sauvegardes/` à côté du fichier
+  (`carnet-AAAAMMJJ-HHMMSS.sqlite`) : une copie avant d'écraser le fichier, à
+  la première écriture après le lancement du serveur, puis au plus une toutes
+  les 15 minutes. Les 30 dernières sont gardées.
+- **Plusieurs onglets ou navigateurs** peuvent ouvrir la même adresse. Une
+  écriture fondée sur une version dépassée est refusée (HTTP 412), puis
+  fusionnée.
+- **Sécurité** : écoute sur `127.0.0.1` (cet ordinateur seulement), refuse les
+  requêtes venues d'autres sites (contrôle des en-têtes `Host` et `Origin`) et
+  ne sert que les fichiers de l'application.
+- Relancer `serveur.py` alors qu'il tourne déjà pour le même fichier ouvre
+  simplement le navigateur sur le serveur existant.
+
+| Option | Effet |
+| --- | --- |
+| `--fichier CHEMIN` | fichier de notes, ou dossier où créer `carnet.sqlite` (défaut : `Documents/Carnet/carnet.sqlite`, sinon `Carnet/carnet.sqlite` dans le dossier personnel) |
+| `--port 8765` | port ; le suivant libre est pris s'il est occupé |
+| `--hote 127.0.0.1` | adresse d'écoute ; `0.0.0.0` ouvre l'accès au réseau local, **sans mot de passe** |
+| `--sauvegardes DOSSIER` | dossier des copies de sécurité |
+| `--garder 30` | nombre de copies gardées (`0` : aucune) |
+| `--intervalle 15` | minutes au minimum entre deux copies |
+| `--sans-navigateur` | ne pas ouvrir le navigateur |
+
+Par exemple, avec un fichier dans un dossier synchronisé :
+
+```bash
+python3 serveur.py --fichier ~/Nextcloud/Notes/carnet.sqlite
+```
+
+Les lanceurs transmettent ces options (`lancer-carnet.bat --port 9000`). Sous
+macOS, si le premier double-clic sur `lancer-carnet.command` est bloqué, faire
+clic droit → *Ouvrir* (et `chmod +x lancer-carnet.command` si l'archive a
+perdu les droits d'exécution).
+
+Le navigateur range ses réglages (thème, configuration WebDAV…) et sa copie
+de secours par adresse : gardez toujours la même (`http://127.0.0.1:8765/`).
+Avec un autre port, ou `localhost` au lieu de `127.0.0.1`, les réglages
+repartent de zéro ; les notes, elles, restent dans le fichier.
+
+### Fichier choisi (Chrome, Edge, Opera, Brave…)
+
+« Enregistrer dans un fichier… » crée le fichier (ou en remplace un) et y
+écrit la base actuelle. « Ouvrir un fichier existant… », par exemple celui
+d'une autre machine dans un dossier synchronisé, propose, s'il contient
+d'autres notes, d'ouvrir son contenu, de fusionner les deux bases ou de le
+remplacer. La version écartée est gardée dans les sauvegardes automatiques.
+
+Le fichier est retrouvé à chaque ouverture de Carnet, mais le navigateur peut
+redemander l'autorisation d'y écrire, en général après son redémarrage : la
+carte affiche alors « Réautoriser carnet.sqlite », et un clic suffit. D'ici
+là, les modifications sont gardées dans le navigateur, puis écrites (ou
+fusionnées si le fichier a changé entre-temps).
+
+« Ne plus utiliser ce fichier » revient au mode navigateur seul ; le fichier
+reste sur le disque.
+
+### Navigateur seul
+
+Les notes ne sont que dans le stockage du navigateur. Carnet lui demande de
+ne pas l'effacer de lui-même, mais « Effacer les données de navigation » le
+supprime, et une fenêtre privée ou un autre profil n'y ont pas accès :
+exportez régulièrement (« Exporter .sqlite »), utilisez WebDAV, ou passez à
+l'un des deux autres modes.
+
+### Reprendre des notes existantes
+
+- **Navigateur seul → fichier choisi** (même navigateur, même adresse) :
+  « Enregistrer dans un fichier… » y écrit la base actuelle, rien d'autre à
+  faire.
+- **Vers le serveur local** : la page du serveur a une autre adresse, et le
+  navigateur n'y voit pas les notes de l'ancienne page. Dans l'ancienne page,
+  cliquer sur « Exporter .sqlite », puis lancer `serveur.py --fichier` sur le
+  fichier exporté, ou l'importer dans la page du serveur (« Importer »).
+- La synchronisation **WebDAV** reste disponible dans les trois modes, en plus
+  du fichier.
 
 ## Fonctionnalités
 
@@ -79,16 +221,19 @@ WebDAV.
 - Mot de passe WebDAV mémorisable **chiffré par une phrase secrète**
   (PBKDF2 + AES-GCM), demandée une fois par session.
 - **Sauvegardes automatiques** : N versions dans le navigateur (intervalle
-  réglable, restauration et téléchargement dans *Réglages*) et, en option, une
-  copie quotidienne tournante sur 7 jours à côté du fichier WebDAV
-  (`carnet.backup-lun.sqlite`…).
+  réglable, restauration et téléchargement dans *Réglages*), copies de
+  sécurité de `serveur.py` dans `sauvegardes/` à côté du fichier et, en
+  option, une copie quotidienne tournante sur 7 jours à côté du fichier
+  WebDAV (`carnet.backup-lun.sqlite`…). Importer une base, la vider ou
+  recharger la démo sauvegarde d'abord la base actuelle.
 - **Export Markdown** en `.zip` (arborescence des dossiers, images dans
   `_attachments`, archives dans `_Archives`, tâches hors notes dans
   `_Tâches.md`) et **import** de fichiers `.md`, d'un dossier (coffre
   Obsidian…) ou d'un `.zip`.
 - **Application installable** (PWA) lorsqu'elle est servie en HTTP(S) :
   `manifest.webmanifest`, icônes dans `icons/` et `sw.js`, qui ne met en cache
-  que la coquille de l'application (jamais les requêtes WebDAV). Après une
+  que la coquille de l'application (jamais les requêtes WebDAV ni celles de
+  `serveur.py`). Après une
   mise à jour de `vendor/`, incrémenter `CACHE` dans `sw.js`.
 
 **Confort**
@@ -133,6 +278,41 @@ dans `scripts/vendor.mjs`.
 
 Les clés de stockage internes (`pkm_…`) ont été conservées lors du changement
 de nom : une installation existante retrouve ses données.
+
+## Nouveau modèle d'enregistrement
+
+Jusqu'ici, les notes ne vivaient que dans le stockage interne du navigateur
+(IndexedDB). Un nettoyage des données de navigation, un changement de profil
+ou d'ordinateur les faisait disparaître, et aucun autre outil ne pouvait les
+lire. Le bouton « Lier fichier local » ne faisait qu'une copie en écriture
+seule : le lien était perdu au rechargement de la page, le fichier n'était
+jamais relu au démarrage, et une version modifiée ailleurs était écrasée sans
+vérification.
+
+Désormais :
+
+- les notes sont enregistrées dans un fichier `.sqlite` sur le disque :
+  directement depuis le navigateur (File System Access API) quand il le
+  permet, ou par le serveur local `serveur.py` avec tous les navigateurs ;
+- IndexedDB n'est plus qu'une copie de secours, toujours au moins aussi
+  récente que le fichier, qui permet un démarrage instantané et le travail
+  hors ligne ;
+- le lien avec le fichier est conservé d'une session à l'autre ;
+- chaque écriture vérifie que le fichier n'a pas changé (ETag et `If-Match`
+  avec le serveur, date et taille pour un fichier choisi) : une version
+  modifiée ailleurs est chargée ou fusionnée, jamais écrasée ;
+- les onglets ouverts sur le même fichier se coordonnent (verrou Web Locks,
+  BroadcastChannel) ;
+- importer une base, la vider ou recharger la démo sauvegarde d'abord la base
+  actuelle ;
+- la carte de la barre latérale montre en permanence où vont les données et
+  signale un problème (serveur arrêté, autorisation à renouveler, fichier
+  illisible) ;
+- en mode navigateur seul, Carnet demande au navigateur un stockage
+  persistant.
+
+Fichiers ajoutés : `serveur.py`, `lancer-carnet.bat` et
+`lancer-carnet.command`.
 
 ## Corrections apportées à la version d'origine
 
