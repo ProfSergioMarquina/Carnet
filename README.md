@@ -190,6 +190,7 @@ l'un des deux autres modes.
   de tâches.
 - **Archives** : une note archivée sort des listes, de la recherche et des
   orphelines sans être supprimée.
+- **Corbeille** : voir [Suppression des notes et corbeille](#suppression-des-notes-et-corbeille).
 - **Comparaison de révisions** (différences ligne à ligne) avant restauration.
 
 **Organisation et recherche**
@@ -249,10 +250,46 @@ l'un des deux autres modes.
   `#view=…` partageable).
 
 **Compatibilité** : la base est migrée automatiquement (nouvelles tables
-`attachments`, `note_aliases`, `saved_searches`, colonne
+`attachments`, `note_aliases`, `saved_searches`, `notes_trash`, colonne
 `tasks.recurrence_rule`). Une version antérieure de Carnet qui synchronise le
 même fichier WebDAV ignore ces données et peut les effacer lors d'une fusion :
 mettre à jour toutes les machines.
+
+## Suppression des notes et corbeille
+
+- **Supprimer sans ouvrir** : dans chaque liste de notes (toutes les notes,
+  dossier, boîte de réception, étiquette, recherche, orphelines, archives),
+  chaque carte a un bouton corbeille. Il apparaît au survol de la carte ou
+  au clavier (Tab), et reste toujours visible sur écran tactile. Le bouton
+  corbeille de la note ouverte et la palette de commandes (Ctrl+K, « Placer
+  … dans la corbeille ») font la même chose.
+- **Pas de confirmation** : la note part dans la corbeille, et le message qui
+  s'affiche propose « Annuler » pendant quelques secondes.
+- **Corbeille** (barre latérale, section *Hygiène*, avec le nombre de notes) :
+  date de suppression, dossier d'origine, jours restants avant destruction,
+  aperçu en lecture seule (clic sur le titre), **Restaurer**, **Supprimer
+  définitivement** et **Vider la corbeille** (ces deux dernières actions
+  demandent confirmation).
+- **Destruction après 30 jours** : une note supprimée depuis plus de 30 jours
+  est détruite au démarrage de Carnet, puis toutes les heures si l'onglet
+  reste ouvert.
+- **Restaurer** remet la note dans son dossier (la boîte de réception s'il a
+  été supprimé entre-temps), avec ses révisions, ses tâches Markdown (statut
+  « en cours », « en attente »… compris) et les tâches manuelles qui lui
+  étaient rattachées. Si une autre note a pris le même titre entre-temps,
+  la note restaurée reçoit un slug suffixé (`titre-2`).
+- Pendant son passage dans la corbeille, la note n'apparaît plus nulle part
+  (listes, recherche, liens, tâches, statistiques). Un `[[lien]]` vers elle
+  devient un lien brisé : la vue *Liens brisés* propose alors « Restaurer
+  depuis la corbeille » au lieu de « Créer la note ». Une image utilisée par
+  une note de la corbeille n'est pas comptée comme inutilisée.
+- **Synchronisation** (WebDAV ou fichier modifié ailleurs) : la corbeille
+  est fusionnée comme le reste. Une note mise à la corbeille sur une machine
+  y est aussi sur les autres ; une restauration ou une destruction faite sur
+  l'une s'applique aux autres. Une note modifiée sur une machine après sa
+  suppression sur une autre revient (la modification la plus récente gagne).
+- Les notes de la corbeille sont dans la table `notes_trash` du fichier
+  `.sqlite` ; elles ne sont pas incluses dans l'export Markdown.
 
 ## Bibliothèques embarquées
 
