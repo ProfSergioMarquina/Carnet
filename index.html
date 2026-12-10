@@ -6840,7 +6840,14 @@
 
       /* ---- VUE 3 : GESTION DES TÂCHES ---- */
       renderTasksView(container) {
-        const folders = DB.all('SELECT id, name, depth FROM folders ORDER BY depth, name');
+        const folders = DB.all('SELECT id, name, depth, parent_id FROM folders ORDER BY depth, name');
+        // Chemin de chaque dossier, de la racine au dossier lui-même : le tri
+        // par profondeur garantit que le parent est connu avant ses enfants.
+        const folderPaths = new Map();
+        folders.forEach(f => {
+          const parent = f.parent_id ? folderPaths.get(f.parent_id) : null;
+          folderPaths.set(f.id, [...(parent || []), f.name]);
+        });
         const tags = DB.all('SELECT DISTINCT tag FROM task_tags ORDER BY tag');
         const sort = Prefs.get('taskSort') === 'manual' ? 'manual' : 'priority';
 
@@ -6889,6 +6896,7 @@
         const tasks = DB.all(`
           ${cte}
           SELECT t.*, n.title AS note_title,
+            COALESCE(t.folder_id, n.folder_id) AS eff_folder_id,
             (SELECT COUNT(*) FROM tasks s WHERE s.parent_task_id = t.id) AS sub_total,
             (SELECT COUNT(*) FROM tasks s WHERE s.parent_task_id = t.id AND s.status = 'done') AS sub_done
           FROM tasks t
@@ -6906,6 +6914,16 @@
         const selectCls = 'px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 focus:outline-none';
         const ghostBtn = 'px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 transition-colors';
 
+        // Dossier de rattachement de la tâche : le sien, sinon celui de sa note.
+        // Faute de place, les dossiers parents se raccourcissent avant le nom du
+        // dossier lui-même. Un clic filtre la liste sur ce dossier.
+        const folderChip = (t) => {
+          const path = t.eff_folder_id ? folderPaths.get(t.eff_folder_id) : null;
+          if (!path) return `<span class="inline-flex items-center gap-1 italic text-zinc-400">${Icons.folder}<span>Sans dossier</span></span>`;
+          const parents = path.slice(0, -1);
+          return `<button onclick="App.filterTasksByFolder('${Utils.escAttrJs(t.eff_folder_id)}')" title="${Utils.esc(path.join(' / '))} — afficher les tâches de ce dossier" class="inline-flex items-center gap-1 min-w-0 max-w-full text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:underline">${Icons.folder}<span class="flex min-w-0">${parents.length ? `<span class="truncate">${Utils.esc(parents.join(' / '))} /&nbsp;</span>` : ''}<span class="truncate shrink-0 max-w-full">${Utils.esc(path[path.length - 1])}</span></span></button>`;
+        };
+
         const renderTaskCard = (t) => `
           <div data-task-row="${Utils.esc(t.id)}" ${canDrag && t.source === 'manual' ? 'draggable="true"' : ''} class="group px-4 py-3 rounded-xl bg-white dark:bg-zinc-900 border ${sel.has(t.id) ? 'border-zinc-900 dark:border-zinc-100' : 'border-zinc-200/90 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700'} flex items-start justify-between gap-3 text-[13px] transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.02)] ${canDrag && t.source === 'manual' ? 'cursor-grab' : ''}">
             <div class="flex items-start gap-3 min-w-0 flex-1">
@@ -6921,6 +6939,7 @@
                   ${t.recurrence ? `<span class="inline-flex items-center gap-1 text-zinc-500">${Icons.repeat} ${Utils.esc(Utils.recurrenceLabel(t.recurrence, t.recurrence_rule))}</span>` : ''}
                   ${t.sub_total > 0 ? `<span class="font-mono tabular-nums px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-[10px]">${t.sub_done}/${t.sub_total}</span>` : ''}
                   ${t.source === 'markdown' ? '<span class="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 border border-zinc-200/80 dark:border-zinc-700 text-zinc-600 dark:text-zinc-400 font-mono text-[10px]">MD</span>' : ''}
+                  ${folderChip(t)}
                   ${t.note_title ? `<button onclick="App.openNote('${Utils.escAttrJs(t.note_id)}')" class="text-blue-700 dark:text-blue-400 hover:underline">${Utils.esc(t.note_title)}</button>` : ''}
                 </div>
               </div>
@@ -7040,6 +7059,7 @@
                         ${colTasks.map(t => `
                           <div draggable="true" data-board-task="${Utils.esc(t.id)}" class="p-3 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 text-xs space-y-2.5 shadow-[0_1px_2px_rgba(0,0,0,0.02)] cursor-grab">
                             <button onclick="App.openTaskModal('${Utils.escAttrJs(t.id)}')" class="text-left font-medium text-zinc-900 dark:text-zinc-100 hover:underline block leading-snug">${Utils.esc(t.title)}</button>
+                            <div class="flex min-w-0 text-[11px]">${folderChip(t)}</div>
                             <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
                               <span class="flex items-center gap-1.5">${Utils.priorityBadge(t.priority)} ${t.due_date ? '<span class="tabular-nums">' + Utils.formatDateShort(t.due_date) + '</span>' : ''}</span>
                               <select onchange="App.changeTaskStatus('${Utils.escAttrJs(t.id)}', this.value)" class="bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded px-1.5 py-0.5 text-[10px] text-zinc-700 dark:text-zinc-300 focus:outline-none">
@@ -7125,6 +7145,13 @@
 
       setTaskSubView(v) {
         this.state.taskSubView = v;
+        this.renderWorkspace();
+      },
+
+      // Clic sur le dossier d'une tâche : filtre la liste (ou le tableau) sur ce dossier.
+      filterTasksByFolder(folderId) {
+        this.state.taskFolderFilter = folderId;
+        if (this.state.taskSubView === 'inbox') this.state.taskSubView = 'list';
         this.renderWorkspace();
       },
 
