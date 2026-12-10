@@ -213,6 +213,9 @@ l'un des deux autres modes.
 - Sélection multiple et actions groupées (statut, priorité, dossier,
   report +1 j / +7 j, échéance, suppression) ; tri manuel par glisser-déposer ;
   glisser entre les colonnes du tableau change le statut.
+- Chaque tâche de la liste, de l'inbox et du tableau affiche son **dossier**
+  (le sien, sinon celui de sa note), avec le chemin complet
+  (« Projets / Client / … ») ; un clic filtre les tâches sur ce dossier.
 - **Rappels** par notifications du navigateur (tâches du jour et en retard,
   onglet ouvert).
 - Vue **Statistiques** : tâches terminées et notes créées par semaine, série
