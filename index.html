@@ -39,6 +39,14 @@
     .dark ::-webkit-scrollbar-thumb { background: rgba(161, 161, 170, 0.22); }
     .dark ::-webkit-scrollbar-thumb:hover { background: rgba(161, 161, 170, 0.4); }
 
+    /* Bouton « corbeille » des cartes de note : au survol ou au clavier ;
+       toujours visible sur écran tactile (pas de survol). */
+    @media (hover: hover) {
+      .note-card .note-card-action { opacity: 0; }
+      .note-card:hover .note-card-action,
+      .note-card:focus-within .note-card-action { opacity: 1; }
+    }
+
     /* Rendu Markdown éditorial (Mode clair par défaut + adaptation sombre) */
     .md-preview { color: #27272a; }
     .dark .md-preview { color: #e4e4e7; }
@@ -435,7 +443,8 @@
       disk: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>',
       server: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>',
       browser: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 8h20"/><path d="M6 4v4"/><path d="M10 4v4"/></svg>',
-      cloud: '<svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>'
+      cloud: '<svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>',
+      restore: '<svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>'
     };
 
     /* =========================================================================
@@ -667,7 +676,8 @@
         if (p === 2) return '<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-zinc-100 text-zinc-700 border border-zinc-200/80 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700 tabular-nums">P2</span>';
         return '<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-zinc-50 text-zinc-500 border border-zinc-200/60 dark:bg-zinc-900 dark:text-zinc-400 dark:border-zinc-800 tabular-nums">P3</span>';
       },
-      toast(message, type = 'info') {
+      /** action facultative : { label, onClick } affiche un bouton (« Annuler »…) et prolonge l'affichage. */
+      toast(message, type = 'info', { action = null } = {}) {
         const dotColors = {
           info: 'bg-zinc-400',
           success: 'bg-emerald-500',
@@ -677,11 +687,25 @@
         const el = document.createElement('div');
         el.className = 'pointer-events-auto flex items-center gap-2 px-3.5 py-2.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 border border-zinc-800 dark:border-zinc-200 shadow-lg text-xs font-medium transition-all duration-200 max-w-sm';
         el.innerHTML = `<span class="w-1.5 h-1.5 rounded-full ${dotColors[type] || dotColors.info} shrink-0"></span><span>${this.esc(message)}</span>`;
-        document.getElementById('toast-container').appendChild(el);
-        setTimeout(() => {
+        const dismiss = () => {
+          if (el.dataset.closing) return;
+          el.dataset.closing = '1';
           el.classList.add('opacity-0', 'translate-y-1');
           setTimeout(() => el.remove(), 220);
-        }, 3200);
+        };
+        if (action && action.label && typeof action.onClick === 'function') {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'ml-1 px-2 py-0.5 rounded-md font-semibold underline underline-offset-2 hover:bg-white/10 dark:hover:bg-zinc-900/10 shrink-0';
+          btn.textContent = action.label;
+          btn.addEventListener('click', () => {
+            dismiss();
+            action.onClick();
+          });
+          el.appendChild(btn);
+        }
+        document.getElementById('toast-container').appendChild(el);
+        setTimeout(dismiss, action ? 7000 : 3200);
       }
     };
 
@@ -2532,6 +2556,30 @@
           );
         `);
 
+        // Corbeille : une note supprimée y est gardée, à l'identique, jusqu'à sa
+        // destruction (30 jours après, ou quand la corbeille est vidée). Elle
+        // quitte la table notes : aucune requête des vues n'a à l'exclure, et son
+        // titre redevient libre. extra (JSON) garde ce que la suppression efface
+        // et que le contenu ne permet pas de reconstruire : révisions, statut des
+        // tâches Markdown, tâches manuelles rattachées, chemin du dossier.
+        db.run(`
+          CREATE TABLE IF NOT EXISTS notes_trash (
+            id TEXT PRIMARY KEY,
+            folder_id TEXT,
+            title TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            content TEXT NOT NULL DEFAULT '',
+            frontmatter TEXT DEFAULT '{}',
+            pinned INTEGER DEFAULT 0,
+            archived INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            deleted_at TEXT NOT NULL,
+            extra TEXT NOT NULL DEFAULT '{}'
+          );
+          CREATE INDEX IF NOT EXISTS idx_notes_trash_deleted_at ON notes_trash(deleted_at);
+        `);
+
         // Base antérieure aux propriétés : extraire une fois le frontmatter existant
         // (alias, étiquettes « tags: », colonne frontmatter).
         if (!hadAliases && this.allOn(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'notes'").length) {
@@ -3055,10 +3103,144 @@
         return true;
       },
 
-      deleteNote(id) {
+      /* ---- Corbeille ---- */
+      TRASH_RETENTION_DAYS: 30,
+
+      /** Date ISO avant laquelle une note de la corbeille est détruite. */
+      trashCutoff(nowMs = Date.now()) {
+        return new Date(nowMs - this.TRASH_RETENTION_DAYS * 24 * 3600 * 1000).toISOString();
+      },
+
+      /**
+       * Place une note dans la corbeille : copie dans notes_trash, puis
+       * suppression de la table notes (liens, étiquettes, alias, révisions et
+       * tâches Markdown partent avec elle, les tâches manuelles sont détachées).
+       * Le tombstone « note » propage la suppression aux autres machines.
+       */
+      trashNote(id) {
+        const note = this.get('SELECT * FROM notes WHERE id = ?', [id]);
+        if (!note) return false;
+        const extra = {
+          folderPath: this.getFolderPath(note.folder_id).map(f => f.name),
+          revisions: this.all('SELECT content, saved_at FROM revisions WHERE note_id = ? ORDER BY id', [id]),
+          mdTasks: this.all("SELECT id, title, status, completed_at, created_at FROM tasks WHERE note_id = ? AND source = 'markdown' ORDER BY position", [id]),
+          linkedTasks: this.all("SELECT id FROM tasks WHERE note_id = ? AND source = 'manual'", [id]).map(t => t.id)
+        };
+        this.run(`
+          INSERT OR REPLACE INTO notes_trash (id, folder_id, title, slug, content, frontmatter, pinned, archived, created_at, updated_at, deleted_at, extra)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `, [note.id, note.folder_id, note.title, note.slug, note.content || '', note.frontmatter || '{}', note.pinned ? 1 : 0, note.archived ? 1 : 0,
+            note.created_at, note.updated_at, Utils.nowIso(), JSON.stringify(extra)]);
         this.recordTombstone('note', id);
         this.run('DELETE FROM notes WHERE id = ?', [id]);
         Storage.scheduleSave();
+        return true;
+      },
+
+      /** Notes de la corbeille non expirées, les plus récemment supprimées d'abord. */
+      listTrash() {
+        return this.all('SELECT * FROM notes_trash WHERE deleted_at >= ? ORDER BY deleted_at DESC', [this.trashCutoff()])
+          .map(t => {
+            let extra = {};
+            try { extra = JSON.parse(t.extra || '{}') || {}; } catch { extra = {}; }
+            return { ...t, extra };
+          });
+      },
+
+      trashCount() {
+        return this.get('SELECT COUNT(*) AS c FROM notes_trash WHERE deleted_at >= ?', [this.trashCutoff()])?.c || 0;
+      },
+
+      /**
+       * Remet une note de la corbeille dans son dossier (la boîte de réception
+       * s'il n'existe plus), avec ses révisions, le statut de ses tâches
+       * Markdown et ses tâches manuelles. updated_at prend la date de la
+       * restauration : plus récente que le tombstone, la note l'emporte sur la
+       * suppression lors des fusions avec les autres machines.
+       * Retourne { id, title, folderMissing } ou null.
+       */
+      restoreTrashedNote(id) {
+        const t = this.get('SELECT * FROM notes_trash WHERE id = ?', [id]);
+        if (!t) return null;
+        let extra = {};
+        try { extra = JSON.parse(t.extra || '{}') || {}; } catch { extra = {}; }
+        const now = Utils.nowIso();
+        // Déjà revenue (fusion avec une machine qui l'avait restaurée) : il ne
+        // reste qu'à vider l'entrée.
+        if (this.get('SELECT id FROM notes WHERE id = ?', [id])) {
+          this.run('DELETE FROM notes_trash WHERE id = ?', [id]);
+          Storage.scheduleSave();
+          return { id, title: t.title, folderMissing: false };
+        }
+        const folderId = t.folder_id && this.get('SELECT id FROM folders WHERE id = ?', [t.folder_id]) ? t.folder_id : null;
+        // Titre repris entre-temps par une autre note : slug suffixé, comme à la création.
+        const baseSlug = t.slug || Utils.slugify(t.title);
+        let slug = baseSlug;
+        let suffix = 2;
+        while (this.get('SELECT id FROM notes WHERE slug = ?', [slug])) {
+          slug = `${baseSlug}-${suffix++}`;
+        }
+        this.run(`
+          INSERT INTO notes (id, folder_id, title, slug, content, frontmatter, pinned, archived, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `, [t.id, folderId, t.title, slug, t.content || '', t.frontmatter || '{}', t.pinned ? 1 : 0, t.archived ? 1 : 0, t.created_at, now]);
+        // Tâches Markdown d'avant la suppression : syncNoteMetadataOn les retrouve
+        // par leur titre et conserve identifiant, statut et dates.
+        (Array.isArray(extra.mdTasks) ? extra.mdTasks : []).forEach((tk, idx) => {
+          if (!tk || !tk.id || !tk.title) return;
+          this.run(`
+            INSERT OR IGNORE INTO tasks (id, note_id, title, status, priority, position, source, completed_at, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 2, ?, 'markdown', ?, ?, ?)
+          `, [tk.id, t.id, tk.title, ['backlog', 'todo', 'in_progress', 'waiting', 'done', 'cancelled'].includes(tk.status) ? tk.status : 'todo',
+              idx, tk.completed_at || null, tk.created_at || now, now]);
+        });
+        this.syncNoteMetadataOn(this.instance, t.id, t.content || '', folderId);
+        const revisions = (Array.isArray(extra.revisions) ? extra.revisions : []).filter(r => r && typeof r.content === 'string' && r.saved_at).slice(-15);
+        revisions.forEach(r => {
+          this.run('INSERT INTO revisions (note_id, content, saved_at) VALUES (?, ?, ?)', [t.id, r.content, r.saved_at]);
+        });
+        if (!revisions.length) this.run('INSERT INTO revisions (note_id, content, saved_at) VALUES (?, ?, ?)', [t.id, t.content || '', now]);
+        // Tâches manuelles détachées par la suppression et restées sans note
+        // (updated_at avancé pour que le rattachement gagne à la fusion).
+        (Array.isArray(extra.linkedTasks) ? extra.linkedTasks : []).forEach(taskId => {
+          this.run('UPDATE tasks SET note_id = ?, updated_at = ? WHERE id = ? AND note_id IS NULL', [t.id, now, taskId]);
+        });
+        this.run("DELETE FROM sync_tombstones WHERE entity_type = 'note' AND entity_id = ?", [t.id]);
+        this.run('DELETE FROM notes_trash WHERE id = ?', [t.id]);
+        Storage.scheduleSave();
+        return { id: t.id, title: t.title, folderMissing: Boolean(t.folder_id && !folderId) };
+      },
+
+      /** Destruction définitive d'entrées de la corbeille (propagée aux autres machines). */
+      purgeTrashedNotes(ids) {
+        let n = 0;
+        ids.forEach(id => {
+          if (!this.get('SELECT id FROM notes_trash WHERE id = ?', [id])) return;
+          this.recordTombstone('trash', id);
+          this.run('DELETE FROM notes_trash WHERE id = ?', [id]);
+          n++;
+        });
+        if (n) Storage.scheduleSave();
+        return n;
+      },
+
+      emptyTrash() {
+        return this.purgeTrashedNotes(this.all('SELECT id FROM notes_trash').map(r => r.id));
+      },
+
+      /**
+       * Détruit les notes supprimées depuis plus de 30 jours. Chaque machine
+       * applique la même règle (et la fusion aussi) : pas de tombstone. Aucune
+       * écriture s'il n'y a rien d'expiré.
+       */
+      purgeExpiredTrash() {
+        if (!this.instance) return 0;
+        const cutoff = this.trashCutoff();
+        const n = this.get('SELECT COUNT(*) AS c FROM notes_trash WHERE deleted_at < ?', [cutoff])?.c || 0;
+        if (!n) return 0;
+        this.run('DELETE FROM notes_trash WHERE deleted_at < ?', [cutoff]);
+        Storage.scheduleSave();
+        return n;
       },
 
       setNoteArchived(id, archived) {
@@ -3100,10 +3282,17 @@
         Storage.scheduleSave();
       },
 
-      /** Pièces jointes avec le nombre de notes qui les citent (att:ID). */
+      /**
+       * Pièces jointes avec les notes qui les citent (att:ID). Celles de la
+       * corbeille comptent (trashed: true) : l'image doit survivre jusqu'à la
+       * destruction de la note, qui peut encore être restaurée.
+       */
       listAttachments() {
         const usage = new Map();
-        this.all("SELECT id, title, content FROM notes WHERE content LIKE '%att:%'").forEach(n => {
+        [
+          ...this.all("SELECT id, title, content, 0 AS trashed FROM notes WHERE content LIKE '%att:%'"),
+          ...this.all("SELECT id, title, content, 1 AS trashed FROM notes_trash WHERE content LIKE '%att:%' AND deleted_at >= ?", [this.trashCutoff()])
+        ].forEach(n => {
           const re = /att:([0-9a-f-]{8,})/gi;
           let m;
           const seen = new Set();
@@ -3111,7 +3300,7 @@
             if (seen.has(m[1])) continue;
             seen.add(m[1]);
             if (!usage.has(m[1])) usage.set(m[1], []);
-            usage.get(m[1]).push({ id: n.id, title: n.title });
+            usage.get(m[1]).push({ id: n.id, title: n.title, trashed: Boolean(n.trashed) });
           }
         });
         return this.all('SELECT id, name, mime, size, created_at FROM attachments ORDER BY created_at DESC')
@@ -3890,6 +4079,27 @@
             if (isDeleted('saved_search', r.id, r.updated_at)) return;
             this.runOn(merged, 'INSERT INTO saved_searches (id, name, query, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
               [r.id, r.name, r.query, r.created_at, r.updated_at]);
+          });
+
+          // 5 ter. Corbeille : union, mise en corbeille la plus récente gagnante.
+          // Une entrée disparaît si sa note a survécu à la fusion (restaurée, ou
+          // modifiée ailleurs après la suppression), si la corbeille a été vidée
+          // depuis (tombstone « trash ») ou après 30 jours.
+          const trashMap = new Map();
+          [loc, rem].forEach(db => {
+            this.allOn(db, 'SELECT * FROM notes_trash').forEach(t => {
+              const prev = trashMap.get(t.id);
+              if (!prev || t.deleted_at > prev.deleted_at) trashMap.set(t.id, t);
+            });
+          });
+          const trashCutoff = this.trashCutoff();
+          trashMap.forEach(t => {
+            if (validNoteIds.has(t.id) || t.deleted_at < trashCutoff || isDeleted('trash', t.id, t.deleted_at)) return;
+            this.runOn(merged, `
+              INSERT INTO notes_trash (id, folder_id, title, slug, content, frontmatter, pinned, archived, created_at, updated_at, deleted_at, extra)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `, [t.id, t.folder_id, t.title, t.slug, t.content || '', t.frontmatter || '{}', t.pinned ? 1 : 0, t.archived ? 1 : 0,
+                t.created_at, t.updated_at, t.deleted_at, t.extra || '{}']);
           });
 
           // 6. Insertion des tombstones fusionnés (conservation 90 jours)
@@ -5589,6 +5799,10 @@
           Reminders.start();
           this.registerServiceWorker();
           Primary.start(start);
+          // Corbeille : notes supprimées depuis plus de 30 jours détruites au
+          // démarrage, puis toutes les heures (l'onglet peut rester ouvert).
+          this.purgeExpiredTrash();
+          setInterval(() => this.purgeExpiredTrash(), 3600 * 1000);
 
           // Synchronisation automatique au démarrage si WebDAV configuré
           if (WebDAV.isConfigured() && WebDAV.config.syncOnStartup) {
@@ -5865,7 +6079,7 @@
       },
 
       filterLabel(type, value) {
-        const fixed = { inbox: 'Boîte de réception', all: 'Toutes les notes', orphans: 'Notes orphelines', broken: 'Liens brisés', archived: 'Archives', attachments: 'Pièces jointes' };
+        const fixed = { inbox: 'Boîte de réception', all: 'Toutes les notes', orphans: 'Notes orphelines', broken: 'Liens brisés', archived: 'Archives', attachments: 'Pièces jointes', trash: 'Corbeille' };
         if (fixed[type]) return fixed[type];
         if (type === 'tag') return '#' + value;
         if (type === 'search') return `Recherche : « ${value} »`;
@@ -6034,6 +6248,7 @@
         `)?.c || 0;
         const archivedCount = DB.get('SELECT COUNT(*) AS c FROM notes WHERE archived = 1')?.c || 0;
         const attCount = DB.get('SELECT COUNT(*) AS c FROM attachments')?.c || 0;
+        const trashCount = DB.trashCount();
 
         const hyg = (type, label, icon, count, countCls = 'text-zinc-400') => {
           const on = this.state.view === 'notes_list' && this.state.listFilter?.type === type;
@@ -6047,7 +6262,8 @@
           hyg('orphans', 'Notes orphelines', Icons.orphan, orphansCount) +
           hyg('broken', 'Liens brisés', Icons.linkBroken, kpi.broken_links || 0, kpi.broken_links > 0 ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-zinc-400') +
           hyg('archived', 'Archives', Icons.archive, archivedCount) +
-          hyg('attachments', 'Pièces jointes', Icons.image, attCount);
+          hyg('attachments', 'Pièces jointes', Icons.image, attCount) +
+          hyg('trash', 'Corbeille', Icons.trash, trashCount);
       },
 
       /** Étiquettes en arbre (projet/alpha sous projet), avec compte des notes de la branche. */
@@ -6479,7 +6695,7 @@
                 <button onclick="App.togglePinNote('${Utils.escAttrJs(note.id)}')" title="${note.pinned ? 'Désépingler' : 'Épingler'}" class="p-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 ${note.pinned ? 'text-zinc-900 dark:text-zinc-100' : 'text-zinc-400'} transition-colors">${note.pinned ? Icons.pinFilled : Icons.pin}</button>
                 <button onclick="App.toggleArchiveNote('${Utils.escAttrJs(note.id)}')" title="${note.archived ? 'Sortir des archives' : 'Archiver la note'}" class="${btn} ${note.archived ? 'text-amber-600 dark:text-amber-400' : ''}">${Icons.archive}</button>
                 <button onclick="App.exportNoteMd('${Utils.escAttrJs(note.id)}')" title="Exporter en Markdown (.md)" class="px-2 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 font-mono text-[11px] transition-colors">.md</button>
-                <button onclick="App.confirmDeleteNote('${Utils.escAttrJs(note.id)}')" title="Supprimer la note" class="p-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:border-rose-200 text-zinc-400 hover:text-rose-600 transition-colors">${Icons.trash}</button>
+                <button onclick="App.trashNote('${Utils.escAttrJs(note.id)}')" title="Placer la note dans la corbeille" aria-label="Placer la note dans la corbeille" class="p-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:border-rose-200 text-zinc-400 hover:text-rose-600 transition-colors">${Icons.trash}</button>
               </div>
             </div>
 
@@ -7654,6 +7870,7 @@
         let notes = [];
         let brokenLinks = [];
         let attachments = [];
+        let trash = [];
 
         if (f.type === 'folder') {
           notes = DB.all('SELECT * FROM notes WHERE folder_id = ? AND archived = 0 ORDER BY pinned DESC, updated_at DESC', [f.value]);
@@ -7678,6 +7895,8 @@
           notes = DB.all('SELECT * FROM notes WHERE archived = 1 ORDER BY updated_at DESC');
         } else if (f.type === 'attachments') {
           attachments = DB.listAttachments();
+        } else if (f.type === 'trash') {
+          trash = DB.listTrash();
         } else if (f.type === 'broken') {
           brokenLinks = DB.all(`
             SELECT l.target_slug, n.id AS source_id, n.title AS source_title, n.content AS source_content
@@ -7694,7 +7913,9 @@
             while ((m = re.exec(b.source_content || '')) !== null) {
               if (Utils.slugify(m[1].trim()) === b.target_slug) { label = m[1].trim(); break; }
             }
-            return { ...b, label };
+            // Cible dans la corbeille : la restaurer plutôt que créer une note homonyme.
+            const trashed = DB.get('SELECT id FROM notes_trash WHERE slug = ? AND deleted_at >= ? ORDER BY deleted_at DESC LIMIT 1', [b.target_slug, DB.trashCutoff()]);
+            return { ...b, label, trashedId: trashed ? trashed.id : null };
           });
         } else if (f.type === 'search') {
           notes = DB.searchNotes(f.value);
@@ -7705,6 +7926,7 @@
         const isSaved = f.type === 'search' && DB.get('SELECT id FROM saved_searches WHERE query = ?', [f.value]);
         const countLabel = f.type === 'broken' ? brokenLinks.length + ' lien(s) brisé(s)'
           : f.type === 'attachments' ? `${attachments.length} pièce(s) jointe(s) · ${Utils.formatBytes(attachments.reduce((n, a) => n + (a.size || 0), 0))}`
+          : f.type === 'trash' ? `${trash.length} note(s) · détruites ${DB.TRASH_RETENTION_DAYS} jours après leur suppression`
           : notes.length + ' document(s)';
         const ghostBtn = 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-200 transition-colors';
 
@@ -7719,7 +7941,9 @@
                     <span class="text-zinc-400 mx-1.5">cité dans</span>
                     <button onclick="App.openNote('${Utils.escAttrJs(b.source_id)}')" class="text-blue-700 dark:text-blue-400 hover:underline font-medium">${Utils.esc(b.source_title)}</button>
                   </div>
-                  <button onclick="App.openOrCreateWikiLink('${Utils.escAttrJs(b.label)}')" class="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-900 text-[11px] font-medium shrink-0 transition-colors">Créer la note</button>
+                  ${b.trashedId
+                    ? `<button onclick="App.restoreNote('${Utils.escAttrJs(b.trashedId)}')" title="La note visée est dans la corbeille" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-900 text-[11px] font-medium shrink-0 transition-colors">${Icons.restore}<span>Restaurer depuis la corbeille</span></button>`
+                    : `<button onclick="App.openOrCreateWikiLink('${Utils.escAttrJs(b.label)}')" class="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-900 text-[11px] font-medium shrink-0 transition-colors">Créer la note</button>`}
                 </div>
               `).join('') || '<div class="py-12 text-center text-xs text-zinc-400 rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800">Aucun lien brisé détecté.</div>'}
             </div>`;
@@ -7733,18 +7957,45 @@
                     <div class="font-medium text-zinc-900 dark:text-zinc-100 truncate" title="${Utils.esc(a.name)}">${Utils.esc(a.name)}</div>
                     <div class="text-[11px] text-zinc-500 tabular-nums">${Utils.formatBytes(a.size)} · ${Utils.formatDateShort(a.created_at)}</div>
                     <div class="text-[11px] truncate">${a.usedBy.length
-                      ? a.usedBy.map(n => `<button onclick="App.openNote('${Utils.escAttrJs(n.id)}')" class="text-blue-700 dark:text-blue-400 hover:underline">${Utils.esc(n.title)}</button>`).join(', ')
+                      ? a.usedBy.map(n => n.trashed
+                        ? `<button onclick="App.previewTrashedNote('${Utils.escAttrJs(n.id)}')" title="Note dans la corbeille" class="text-zinc-500 hover:underline">${Utils.esc(n.title)} (corbeille)</button>`
+                        : `<button onclick="App.openNote('${Utils.escAttrJs(n.id)}')" class="text-blue-700 dark:text-blue-400 hover:underline">${Utils.esc(n.title)}</button>`).join(', ')
                       : '<span class="text-amber-600 dark:text-amber-400">Inutilisée</span>'}</div>
                     <button onclick="App.confirmDeleteAttachment('${Utils.escAttrJs(a.id)}', ${a.usedBy.length})" class="text-[11px] text-rose-600 hover:underline">Supprimer</button>
                   </div>
                 </div>
               `).join('') || '<div class="py-12 text-center text-xs text-zinc-400 rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 sm:col-span-2">Aucune pièce jointe. Collez ou déposez une image dans l’éditeur d’une note.</div>'}
             </div>`;
+        } else if (f.type === 'trash') {
+          body = `
+            <div class="space-y-2">
+              ${trash.map(t => {
+                const idJs = Utils.escAttrJs(t.id);
+                const origin = this.trashOrigin(t);
+                const soon = this.trashDaysLeft(t) <= 3;
+                return `
+                <div class="p-4 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+                  <div class="flex flex-wrap sm:flex-nowrap items-start justify-between gap-3">
+                    <button onclick="App.previewTrashedNote('${idJs}')" title="Aperçu" class="min-w-0 flex-1 text-left">
+                      <span class="block font-semibold text-sm text-zinc-900 dark:text-zinc-100 break-words hover:underline">${Utils.esc(t.title)}</span>
+                      <span class="block text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">Supprimée le ${Utils.esc(this.formatTrashDate(t.deleted_at))} · ${Utils.esc(origin.label)}${origin.missing ? ' (dossier supprimé)' : ''}${t.archived ? ' · archivée' : ''}</span>
+                      <span class="block text-xs text-zinc-500 dark:text-zinc-400 mt-1.5 line-clamp-2 leading-relaxed">${Utils.esc((t.content || '').slice(0, 160))}</span>
+                    </button>
+                    <div class="flex items-center gap-1.5 shrink-0">
+                      <button onclick="App.restoreNote('${idJs}')" class="${ghostBtn}">${Icons.restore}<span>Restaurer</span></button>
+                      <button onclick="App.confirmPurgeNote('${idJs}')" title="Supprimer définitivement" aria-label="Supprimer définitivement « ${Utils.esc(t.title)} »" class="p-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:border-rose-200 text-zinc-400 hover:text-rose-600 transition-colors">${Icons.trash}</button>
+                    </div>
+                  </div>
+                  <p class="text-[11px] mt-2 tabular-nums ${soon ? 'text-amber-600 dark:text-amber-400' : 'text-zinc-400'}">${Utils.esc(this.trashDaysLeftLabel(t))}</p>
+                </div>`;
+              }).join('') || '<div class="py-12 text-center text-xs text-zinc-400 rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800">La corbeille est vide.</div>'}
+            </div>`;
         } else {
           body = `
             <div class="space-y-2">
               ${notes.map(n => `
-                <button draggable="true" data-note-card="${Utils.esc(n.id)}" onclick="App.openNote('${Utils.escAttrJs(n.id)}')" title="Glisser sur un dossier pour classer la note" class="w-full text-left p-4 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 hover:border-zinc-400 dark:hover:border-zinc-600 transition-colors block shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+                <div class="note-card relative">
+                <button draggable="true" data-note-card="${Utils.esc(n.id)}" onclick="App.openNote('${Utils.escAttrJs(n.id)}')" title="Glisser sur un dossier pour classer la note" class="w-full text-left p-4 pr-12 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 hover:border-zinc-400 dark:hover:border-zinc-600 transition-colors block shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
                   <div class="flex items-center justify-between gap-3">
                     <span class="flex items-center gap-2 font-semibold text-sm text-zinc-900 dark:text-zinc-100">
                       ${n.pinned ? `<span class="text-zinc-400">${Icons.pinFilled}</span>` : ''}
@@ -7755,6 +8006,8 @@
                   </div>
                   <p class="text-xs text-zinc-500 dark:text-zinc-400 mt-1.5 line-clamp-2 leading-relaxed">${n.excerptHtml !== undefined ? n.excerptHtml : Utils.esc((n.content || '').slice(0, 160))}</p>
                 </button>
+                <button type="button" onclick="App.trashNote('${Utils.escAttrJs(n.id)}')" title="Placer dans la corbeille" aria-label="Placer « ${Utils.esc(n.title)} » dans la corbeille" class="note-card-action absolute top-3 right-3 p-1.5 rounded-md text-zinc-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300 transition">${Icons.trash}</button>
+                </div>
               `).join('') || `<div class="py-12 text-center text-xs text-zinc-400 rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800">${f.type === 'archived' ? 'Aucune note archivée.' : 'Aucune note dans cette vue.'}</div>`}
             </div>`;
         }
@@ -7770,12 +8023,14 @@
                 ${f.type === 'search' ? (isSaved
                   ? `<button onclick="App.deleteSavedSearch('${Utils.escAttrJs(isSaved.id)}')" class="${ghostBtn}">Retirer des recherches enregistrées</button>`
                   : `<button onclick="App.promptSaveSearch('${Utils.escAttrJs(f.value)}')" class="${ghostBtn}">${Icons.search}<span>Enregistrer la recherche</span></button>`) : ''}
-                ${!['broken', 'attachments', 'archived'].includes(f.type) ? `
+                ${f.type === 'trash' && trash.length ? `<button onclick="App.confirmEmptyTrash()" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-zinc-900 border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-xs font-medium text-rose-700 dark:text-rose-400 transition-colors">${Icons.trash}<span>Vider la corbeille</span></button>` : ''}
+                ${!['broken', 'attachments', 'archived', 'trash'].includes(f.type) ? `
                   <button onclick="App.openTemplatePicker(${f.type === 'folder' ? `'${Utils.escAttrJs(f.value)}'` : 'null'})" class="${ghostBtn}">${Icons.template}<span>Modèle…</span></button>
                   <button onclick="App.createQuickNote('${f.type === 'folder' ? Utils.escAttrJs(f.value) : ''}')" class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-900 text-xs font-medium transition-colors shadow-sm">${Icons.plus}<span>Nouvelle note</span></button>
                 ` : ''}
               </div>
             </div>
+            ${f.type === 'trash' ? `<p class="text-[11px] text-zinc-500 -mt-2 leading-relaxed">Les notes supprimées restent ici ${DB.TRASH_RETENTION_DAYS} jours, puis sont détruites automatiquement. Restaurer une note la remet dans son dossier, avec ses révisions et ses tâches.</p>` : ''}
             ${f.type === 'search' ? `<p class="text-[11px] text-zinc-500 -mt-2">Opérateurs : <code class="font-mono">tag:</code> <code class="font-mono">dossier:</code> <code class="font-mono">prop:clé=valeur</code> <code class="font-mono">titre:</code> <code class="font-mono">avant:AAAA-MM-JJ</code> <code class="font-mono">apres:</code> <code class="font-mono">a:tâche</code> <code class="font-mono">a:image</code> <code class="font-mono">archive:oui|tout</code> <code class="font-mono">-exclure</code> <code class="font-mono">"expression"</code></p>` : ''}
             ${body}
           </div>
@@ -8226,25 +8481,152 @@
         Utils.toast('Dossier supprimé', 'info');
       },
 
-      confirmDeleteNote(id) {
-        this.openModal('Supprimer la note', `
-          <p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">Cette action supprimera définitivement la note, son historique de révisions et ses tâches extraites du Markdown (un tombstone de synchronisation sera enregistré).</p>
+      /* ---- Corbeille ---- */
+
+      /**
+       * Place une note dans la corbeille, depuis la note ouverte ou directement
+       * depuis une liste. Pas de confirmation : la note reste récupérable
+       * 30 jours, et le message propose d'annuler tout de suite.
+       */
+      trashNote(id) {
+        // Saisie en attente (titre compris) enregistrée d'abord : la corbeille
+        // garde la dernière version tapée.
+        this.commitPendingTitle();
+        const note = DB.get('SELECT title FROM notes WHERE id = ?', [id]);
+        if (!note || !DB.trashNote(id)) return;
+        const wasOpen = this.state.view === 'note' && this.state.activeNoteId === id;
+        this.closeModal();
+        if (wasOpen) {
+          this.state.activeNoteId = null;
+          this.navigate('dashboard');
+        } else {
+          this.renderAll();
+        }
+        Utils.toast(`« ${note.title} » placée dans la corbeille`, 'info', {
+          action: { label: 'Annuler', onClick: () => this.restoreNote(id, { reopen: wasOpen }) }
+        });
+      },
+
+      restoreNote(id, { reopen = false } = {}) {
+        const res = DB.restoreTrashedNote(id);
+        this.closeModal('trash-preview');
+        if (!res) {
+          Utils.toast('Cette note n’est plus dans la corbeille', 'warn');
+          this.renderAll();
+          return;
+        }
+        if (reopen) this.openNote(id);
+        else this.renderAll();
+        Utils.toast(res.folderMissing
+          ? `« ${res.title} » restaurée dans la boîte de réception (son dossier n’existe plus)`
+          : `« ${res.title} » restaurée`, 'success');
+      },
+
+      confirmPurgeNote(id) {
+        const t = DB.get('SELECT title FROM notes_trash WHERE id = ?', [id]);
+        if (!t) return;
+        this.openModal('Supprimer définitivement', `
+          <p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">Détruire « <strong class="text-zinc-900 dark:text-zinc-100">${Utils.esc(t.title)}</strong> », son historique de révisions et ses tâches extraites du Markdown ? Elle ne pourra plus être restaurée, ni sur cette machine ni sur celles qui se synchronisent avec elle.</p>
           <div class="flex justify-end gap-2 pt-2">
             <button onclick="App.closeModal()" class="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">Annuler</button>
-            <button onclick="App.deleteNote('${Utils.escAttrJs(id)}')" class="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium">Supprimer</button>
+            <button onclick="App.purgeNote('${Utils.escAttrJs(id)}')" class="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium">Supprimer définitivement</button>
           </div>
         `);
       },
 
-      deleteNote(id) {
-        // La saisie en attente de la note supprimée ne doit pas être rejouée.
-        this.pendingEditorSave = null;
-        this.pendingTitleNoteId = null;
-        DB.deleteNote(id);
-        this.state.activeNoteId = null;
+      purgeNote(id) {
+        const n = DB.purgeTrashedNotes([id]);
         this.closeModal();
-        this.navigate('dashboard');
-        Utils.toast('Note supprimée', 'info');
+        this.renderAll();
+        if (n) Utils.toast('Note supprimée définitivement', 'info');
+      },
+
+      confirmEmptyTrash() {
+        const count = DB.trashCount();
+        if (!count) return;
+        this.openModal('Vider la corbeille', `
+          <p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">Détruire définitivement ${count === 1 ? 'la note' : `les <strong class="text-zinc-900 dark:text-zinc-100">${count} notes</strong>`} de la corbeille ? Cette action est irréversible, et s’applique aussi aux machines qui se synchronisent avec celle-ci.</p>
+          <div class="flex justify-end gap-2 pt-2">
+            <button onclick="App.closeModal()" class="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">Annuler</button>
+            <button onclick="App.emptyTrash()" class="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium">Vider la corbeille</button>
+          </div>
+        `);
+      },
+
+      emptyTrash() {
+        const n = DB.emptyTrash();
+        this.closeModal();
+        this.renderAll();
+        Utils.toast(n ? `Corbeille vidée (${n} note${n > 1 ? 's' : ''} détruite${n > 1 ? 's' : ''})` : 'La corbeille est déjà vide', 'info');
+      },
+
+      /** Destruction des notes supprimées depuis plus de 30 jours (démarrage, puis toutes les heures). */
+      purgeExpiredTrash() {
+        let n = 0;
+        try { n = DB.purgeExpiredTrash(); } catch (err) { console.warn('Purge de la corbeille impossible :', err); }
+        if (!n) return;
+        if (this.state.view === 'notes_list' && this.state.listFilter?.type === 'trash') this.renderAll();
+        else this.renderSidebar();
+      },
+
+      /** Dossier d'origine d'une note de la corbeille, et où elle sera restaurée. */
+      trashOrigin(t) {
+        const current = t.folder_id ? DB.getFolderPath(t.folder_id).map(f => f.name) : [];
+        if (current.length) return { label: current.join(' / '), missing: false };
+        const old = Array.isArray(t.extra?.folderPath) ? t.extra.folderPath : [];
+        if (t.folder_id && old.length) return { label: old.join(' / '), missing: true };
+        return { label: 'Boîte de réception', missing: Boolean(t.folder_id) };
+      },
+
+      /** Jours avant destruction automatique (arrondis au-dessus). */
+      trashDaysLeft(t) {
+        const end = Date.parse(t.deleted_at) + DB.TRASH_RETENTION_DAYS * 24 * 3600 * 1000;
+        return Math.max(0, Math.ceil((end - Date.now()) / (24 * 3600 * 1000)));
+      },
+
+      trashDaysLeftLabel(t) {
+        const d = this.trashDaysLeft(t);
+        return d <= 1 ? 'Détruite dans moins de 24 h' : `Détruite dans ${d} jours`;
+      },
+
+      formatTrashDate(iso) {
+        try {
+          return new Date(iso).toLocaleString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+        } catch {
+          return iso;
+        }
+      },
+
+      /** Aperçu en lecture seule d'une note de la corbeille. */
+      previewTrashedNote(id) {
+        const t = DB.listTrash().find(x => x.id === id);
+        if (!t) {
+          Utils.toast('Cette note n’est plus dans la corbeille', 'warn');
+          this.renderAll();
+          return;
+        }
+        const origin = this.trashOrigin(t);
+        const idJs = Utils.escAttrJs(t.id);
+        this.openModal(t.title, `
+          <div class="space-y-3">
+            <p class="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
+              Supprimée le ${Utils.esc(this.formatTrashDate(t.deleted_at))} · ${Utils.esc(this.trashDaysLeftLabel(t))}<br>
+              Dossier : ${Utils.esc(origin.label)}${origin.missing ? ' (supprimé : la note sera restaurée dans la boîte de réception)' : ''}${t.archived ? ' · archivée' : ''}
+            </p>
+            <div id="trash-preview-body" class="md-preview max-h-[55vh] overflow-y-auto p-4 rounded-lg bg-zinc-50 dark:bg-zinc-800/40 border border-zinc-200 dark:border-zinc-700 text-[13.5px]">${Markdown.render(t.content, DB.knownSlugs(), { embedStack: [t.id] })}</div>
+            <div class="flex justify-end gap-2 pt-1">
+              <button onclick="App.confirmPurgeNote('${idJs}')" class="px-3.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 font-medium">Supprimer définitivement</button>
+              <button onclick="App.restoreNote('${idJs}')" class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-900 font-medium">${Icons.restore}<span>Restaurer</span></button>
+            </div>
+          </div>
+        `, { wide: true, kind: 'trash-preview' });
+        // Lecture seule : cases à cocher inertes ; les [[liens]] ne sont pas
+        // reliés ici, et une ancre interne ne doit pas changer de vue.
+        const body = document.getElementById('trash-preview-body');
+        body.querySelectorAll('input').forEach(i => { i.disabled = true; i.removeAttribute('data-md-line'); });
+        body.addEventListener('click', (e) => {
+          if (e.target.closest('a[href^="#"]')) e.preventDefault();
+        });
       },
 
       async replaceDatabase() {
@@ -8980,6 +9362,7 @@ respond @options 204`
           { label: 'Statistiques', hint: 'Vue', action: () => this.navigate('stats') },
           { label: 'Notes archivées', hint: 'Vue', action: () => this.openFilterList('archived', null, 'Notes archivées') },
           { label: 'Pièces jointes', hint: 'Vue', action: () => this.openFilterList('attachments', null, 'Pièces jointes') },
+          { label: 'Corbeille (notes supprimées)', hint: 'Vue', action: () => this.openFilterList('trash', null, 'Corbeille') },
           { label: 'Exporter en Markdown (.zip)', hint: 'Export', action: () => this.exportMarkdownZip() },
           { label: 'Importer des fichiers Markdown…', hint: 'Import', action: () => this.openImportModal() },
           { label: 'Exporter la base .sqlite', hint: 'Export', action: () => this.exportSqlite() },
@@ -8995,7 +9378,8 @@ respond @options 204`
             { label: `Ajouter une étiquette à « ${activeNote.title} »`, hint: 'Note', action: () => this.promptAddTag(activeNote.id) },
             { label: `${activeNote.archived ? 'Désarchiver' : 'Archiver'} « ${activeNote.title} »`, hint: 'Note', action: () => this.toggleArchiveNote(activeNote.id) },
             { label: `${activeNote.pinned ? 'Désépingler' : 'Épingler'} « ${activeNote.title} »`, hint: 'Note', action: () => this.togglePinNote(activeNote.id) },
-            { label: `Exporter « ${activeNote.title} » en .md`, hint: 'Note', action: () => this.exportNoteMd(activeNote.id) }
+            { label: `Exporter « ${activeNote.title} » en .md`, hint: 'Note', action: () => this.exportNoteMd(activeNote.id) },
+            { label: `Placer « ${activeNote.title} » dans la corbeille`, hint: 'Note', action: () => this.trashNote(activeNote.id) }
           );
         }
         const folders = DB.all('SELECT id, name, depth FROM folders ORDER BY depth, name')

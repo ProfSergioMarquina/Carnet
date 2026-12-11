@@ -1,7 +1,7 @@
 /* Service worker de Carnet : met en cache la seule coquille de l'application
  * (HTML, sql.js, CSS, polices, icônes) pour un démarrage hors ligne.
  * Les requêtes WebDAV et toute autre ressource ne sont jamais interceptées. */
-const CACHE = 'carnet-shell-v1';
+const CACHE = 'carnet-shell-v2';
 const SHELL = [
   './',
   './index.html',
