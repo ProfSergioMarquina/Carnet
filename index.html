@@ -755,16 +755,27 @@
       DB_NAME: 'pkm_sqlite_vault_v1',
       STORE_NAME: 'vault',
       KEY: 'main_sqlite_db',
-      // État du fichier principal intégré dans la copie ci-dessus. Écrit dans la
-      // même transaction que la base : les deux restent cohérents, même avec
-      // plusieurs onglets ouverts ou une fermeture brutale.
+      // Ce que la base ci-dessus a intégré : version du fichier principal
+      // (Primary.base), version WebDAV (dav), sauvegardes des onglets (known).
+      // Écrit dans la même transaction que la base : les deux restent cohérents,
+      // même avec plusieurs onglets ouverts ou une fermeture brutale.
       BASE_KEY: 'main_sqlite_base',
+      // Jeton de la dernière sauvegarde, tous onglets confondus (localStorage).
+      LATEST_KEY: 'pkm_latest_save_v1',
       BACKUP_KEY: 'prev_sqlite_db',
       BACKUP_META_KEY: 'prev_sqlite_meta',
+      TAB: `t${Math.random().toString(36).slice(2, 10)}`,
       saveTimer: null,
       idbPromise: null,
       lastPut: Promise.resolve(),
       lastToken: null,
+      KNOWN_MAX: 500,
+      known: {},            // sauvegardes que la base ouverte a intégrées : { onglet: rang de la dernière }
+      versions: [],         // dernières versions lues ou enregistrées par cet onglet : { token, stamps }
+      saves: 0,             // sauvegardes demandées par cet onglet…
+      saved: 0,             // … et rang de la dernière réussie
+      joining: null,        // reprise en cours de la version d'un autre onglet
+      unreadable: null,     // base non lue au démarrage : ne rien écrire par-dessus
 
       openIDB() {
         // Une seule connexion : les transactions s'exécutent dans l'ordre des
@@ -788,15 +799,22 @@
         return this.idbPromise;
       },
 
+      /** Valeurs de plusieurs clés (null : absente), lues dans une seule transaction. */
+      async readItems(keys) {
+        const idb = await this.openIDB();
+        return await new Promise((resolve, reject) => {
+          const tx = idb.transaction(this.STORE_NAME, 'readonly');
+          const reqs = keys.map(key => tx.objectStore(this.STORE_NAME).get(key));
+          tx.oncomplete = () => resolve(reqs.map(req => req.result || null));
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('Transaction IndexedDB annulée'));
+        });
+      },
+
+      /** Comme readItems, mais une lecture impossible passe pour une clé absente. */
       async getItem(key) {
         try {
-          const idb = await this.openIDB();
-          return await new Promise((resolve, reject) => {
-            const tx = idb.transaction(this.STORE_NAME, 'readonly');
-            const req = tx.objectStore(this.STORE_NAME).get(key);
-            req.onsuccess = () => resolve(req.result || null);
-            req.onerror = () => reject(req.error);
-          });
+          return (await this.readItems([key]))[0];
         } catch (err) {
           console.warn('Lecture IndexedDB impossible :', err);
           return null;
@@ -817,6 +835,8 @@
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error);
           tx.onabort = () => reject(tx.error || new Error('Transaction IndexedDB annulée'));
+          // Rien d'autre à y ajouter : valider sans attendre, l'onglet peut se fermer.
+          if (typeof tx.commit === 'function') tx.commit();
         });
       },
 
@@ -834,19 +854,22 @@
       },
 
       /**
-       * Met à jour l'état de référence rangé avec la copie, seulement si cette
-       * copie est encore celle de la sauvegarde « token » : un autre onglet a pu
-       * en enregistrer une autre entre-temps, qui n'intègre pas forcément ce fichier.
+       * Complète l'état rangé avec la base, seulement si celle-ci est encore celle de
+       * la sauvegarde « token » ou une plus récente de cet onglet : un autre onglet a
+       * pu en enregistrer une autre, qui n'intègre pas forcément la même version.
        */
-      async updateBaseIf(token, base) {
-        if (!token) return;
+      async patchBase(token, patch) {
+        if (!token || this.unreadable) return;
         const idb = await this.openIDB();
         return await new Promise((resolve, reject) => {
           const tx = idb.transaction(this.STORE_NAME, 'readwrite');
           const store = tx.objectStore(this.STORE_NAME);
           const req = store.get(this.BASE_KEY);
           req.onsuccess = () => {
-            if (req.result && req.result.token === token) store.put({ ...base, token }, this.BASE_KEY);
+            const stored = req.result;
+            if (!stored) return;
+            const later = this.parseToken(stored.token)[0] === this.TAB && this.includes(stored, token);
+            if (later || stored.token === token) store.put({ ...stored, ...patch }, this.BASE_KEY);
           };
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error);
@@ -854,8 +877,189 @@
         });
       },
 
-      async loadBuffer() {
-        return await this.getItem(this.KEY);
+      /** Jeton de la base ouverte si elle est enregistrée telle quelle, sinon null. */
+      currentToken() {
+        return this.saveTimer || this.joining ? null : this.lastToken;
+      },
+
+      /**
+       * La base et l'état rangé avec elle : { bytes, record }, lus ensemble (un autre
+       * onglet peut enregistrer entre deux lectures). Une lecture impossible est
+       * réessayée, puis signalée : prise pour une base absente, elle faisait créer une
+       * base vide, aussitôt enregistrée par-dessus la vraie.
+       */
+      async loadMain() {
+        for (let attempt = 1; ; attempt++) {
+          try {
+            const [bytes, record] = await this.readItems([this.KEY, this.BASE_KEY]);
+            return { bytes: bytes && bytes.byteLength ? bytes : null, record };
+          } catch (err) {
+            if (attempt === 3) throw err;
+            await new Promise(r => setTimeout(r, 250 * attempt));
+          }
+        }
+      },
+
+      /* ---- Plusieurs onglets ouverts ----
+         Chaque sauvegarde porte un jeton « onglet.rang » et la liste de celles que la
+         base a intégrées. Un onglet sait ainsi qu'un autre a enregistré depuis, et de
+         quelle version commune partir pour réunir les deux. */
+
+      /** Onglet et rang d'une sauvegarde (rang 1 pour un jeton d'une version antérieure, sans rang). */
+      parseToken(token) {
+        const [tab, rank] = String(token).split('.');
+        return [tab, Number(rank) || 1];
+      },
+
+      /** La version dont voici l'état a-t-elle intégré la sauvegarde « token » ? */
+      includes({ known = {} }, token) {
+        const [tab, rank] = this.parseToken(token);
+        // Liste pleine : un onglet absent est un onglet ancien, retiré de la liste.
+        return known[tab] ? known[tab] >= rank : Object.keys(known).length >= this.KNOWN_MAX;
+      },
+
+      /** La base ouverte a-t-elle intégré cette sauvegarde ? */
+      knows(token) {
+        const [tab, rank] = this.parseToken(token);
+        return !token || (this.known[tab] || 0) >= rank;
+      },
+
+      latestToken() {
+        try { return localStorage.getItem(this.LATEST_KEY); } catch { return null; }
+      },
+
+      /** Retient les sauvegardes qu'intègre une version reprise dans la base ouverte. */
+      adopt({ known = {}, token = null }) {
+        const seen = token ? [...Object.entries(known), this.parseToken(token)] : Object.entries(known);
+        seen.forEach(([tab, rank]) => { this.known[tab] = Math.max(rank, this.known[tab] || 0); });
+      },
+
+      /** Version que la base ouverte est, telle quelle : lue ou enregistrée par cet onglet. */
+      rememberVersion(token, stamps) {
+        this.versions = [...this.versions, { token, stamps }].slice(-10);
+      },
+
+      /** Écrit la base et ce qu'elle a intégré. */
+      async putMain(bytes, stamps, token) {
+        if (this.unreadable) throw new Error('base de ce navigateur non lue, laissée intacte');
+        const [tab, rank] = this.parseToken(token);
+        delete this.known[tab]; // remis en fin de liste : les onglets les plus anciens en sortent
+        this.known[tab] = rank;
+        const known = Object.fromEntries(Object.entries(this.known).slice(-this.KNOWN_MAX));
+        const put = this.putItems([
+          [this.KEY, bytes],
+          [this.BASE_KEY, { ...(Primary.base || Primary.keptBase || {}), dav: WebDAV.baseline(), known, token }]
+        ]);
+        try { localStorage.setItem(this.LATEST_KEY, token); } catch {}
+        await put;
+        this.saved = Math.max(this.saved, rank);
+        this.rememberVersion(token, stamps);
+        Primary.tellTabs({ type: 'cached' });
+      },
+
+      /** Version enregistrée par un autre onglet et pas encore intégrée ici ({ bytes, record }), ou null. */
+      async readUnseen() {
+        const latest = this.latestToken();
+        if (this.knows(latest)) return null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (attempt) await new Promise(r => setTimeout(r, 200)); // annoncée, pas encore écrite
+          const main = await this.loadMain();
+          if (!this.knows(main.record?.token)) return main.bytes && DB.inspectBytes(main.bytes).ok ? main : null;
+        }
+        this.adopt({ token: latest }); // jamais écrite (espace insuffisant…) : ne plus l'attendre
+        return null;
+      },
+
+      /**
+       * Un autre onglet a enregistré depuis la dernière version connue ici : la
+       * reprendre avant d'enregistrer celle-ci. Sans fichier principal (ou s'il est
+       * inaccessible), chaque onglet écrasait sinon tout ce qu'avait écrit l'autre.
+       * Les sauvegardes demandées pendant la lecture sont comprises : c'est la base
+       * ouverte à la fin qui est enregistrée.
+       */
+      async joinTab() {
+        let main = null;
+        try {
+          main = await this.readUnseen();
+        } finally {
+          this.joining = null;
+        }
+        if (main) {
+          try {
+            await this.mergeTab(main);
+            return;
+          } catch (err) {
+            // Ne pas bloquer tout enregistrement : garder l'autre version à part.
+            console.error('Fusion avec un autre onglet impossible :', err);
+            await Backups.create(main.bytes, 'Version d’un autre onglet, non fusionnée');
+            this.adopt(main.record);
+          }
+        }
+        this.lastToken = `${this.TAB}.${++this.saves}`;
+        await this.putMain(DB.exportBytes(), DB.stamps(), this.lastToken);
+      },
+
+      /** Fusionne la base ouverte avec celle d'un autre onglet, et enregistre le résultat. */
+      async mergeTab({ bytes, record }) {
+        App.flushEditor();
+        // Dernière version de cet onglet que l'autre a aussi intégrée.
+        const shared = [...this.versions].reverse().find(v => this.includes(record, v.token));
+        const res = DB.smartMergeBytes(DB.exportBytes(), bytes, null, 'Cet onglet', 'Autre onglet', [shared?.stamps, Primary.commonStamps(record)]);
+        this.adopt(record);
+        Primary.adoptBase(record);
+        WebDAV.adoptBaseline(record.dav);
+        const saving = DB.loadFromUint8(res.bytes);
+        App.afterDatabaseReplaced();
+        const copies = res.stats.conflictCopies;
+        if (copies) Utils.toast(`Note modifiée dans deux onglets à la fois : ${copies} copie(s) de conflit`, 'warn');
+        await saving;
+      },
+
+      /** Reprend dans la base ouverte ce qu'un autre onglet a enregistré depuis. */
+      async catchUp() {
+        if (this.joining) await this.joining.catch(() => {});
+        if (!DB.instance || this.unreadable || this.knows(this.latestToken())) return;
+        App.flushEditor();
+        if (this.saveTimer || this.saved !== this.saves) {
+          // Des modifications attendent aussi ici : leur sauvegarde fusionnera les deux.
+          const keepPristine = !this.saveTimer;
+          this.cancelScheduledSave();
+          await this.saveBuffer(DB.exportBytes(), { keepPristine });
+          return;
+        }
+        const counter = this.changeCounter;
+        const main = await this.readUnseen();
+        App.flushEditor();
+        if (!main || this.changeCounter !== counter || this.knows(main.record.token)) return;
+        const { bytes, record } = main;
+        const mine = this.versions[this.versions.length - 1];
+        if (!mine || !this.includes(record, mine.token)) {
+          await this.mergeTab(main);
+          return;
+        }
+        this.adopt(record);
+        Primary.adoptBase(record);
+        WebDAV.adoptBaseline(record.dav, { exact: true });
+        DB.loadFromUint8(bytes, { save: false });
+        this.lastToken = record.token;
+        const stamps = DB.stamps();
+        this.rememberVersion(record.token, stamps);
+        Primary.save(bytes, record.token, stamps);
+        WebDAV.markLocalDirty();
+        App.afterDatabaseReplaced();
+      },
+
+      /**
+       * Un autre onglet vient d'enregistrer, ou celui-ci revient au premier plan. Quand
+       * le fichier principal est accessible, c'est lui qui relie les onglets (Primary).
+       */
+      async checkTabs() {
+        if (Primary.active() || document.visibilityState !== 'visible') return;
+        try {
+          await this.catchUp();
+        } catch (err) {
+          console.warn('Reprise de la version d’un autre onglet impossible :', err);
+        }
       },
 
       async savePreSyncSnapshot(uint8Array, reason = 'Avant synchro WebDAV') {
@@ -884,6 +1088,7 @@
        * principal s'il y en a un (Primary.save, en arrière-plan).
        * keepPristine : ne pas lever le drapeau « base vierge » (réécriture
        * d'une base inchangée, par exemple vers un fichier nouvellement choisi).
+       * Retourne false si IndexedDB l'a refusée.
        */
       async saveBuffer(uint8Array, { skipAutoPush = false, keepPristine = false } = {}) {
         // Toute sauvegarde réelle signifie que la base n'est plus la base vierge,
@@ -892,13 +1097,19 @@
         // écrasée par la version distante à la synchro suivante. DB.init remet
         // le drapeau après l'enregistrement initial de la base vide.
         if (!keepPristine) this.setPristine(false);
-        const token = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-        const put = this.putItems([[this.KEY, uint8Array], [this.BASE_KEY, { ...(Primary.base || {}), token }]]);
+        const stamps = DB.stamps();
+        let token = null;
+        let put;
+        if (!this.unreadable && (this.joining || !this.knows(this.latestToken()))) {
+          put = this.joining || (this.joining = this.joinTab());
+        } else {
+          token = this.lastToken = `${this.TAB}.${++this.saves}`;
+          put = this.putMain(uint8Array, stamps, token);
+        }
         this.lastPut = put.catch(() => {});
-        this.lastToken = token;
         // Mise en file avant toute attente : les écritures du fichier suivent
         // ainsi l'ordre des sauvegardes.
-        Primary.save(uint8Array, token);
+        Primary.save(uint8Array, token, stamps);
         let cached = true;
         try {
           await put;
@@ -912,6 +1123,7 @@
           WebDAV.markLocalDirty();
           WebDAV.scheduleAutoPush();
         }
+        return cached;
       },
 
       scheduleSave() {
@@ -949,10 +1161,18 @@
 
       /** Base locale « vierge » = base vide créée au premier lancement, jamais modifiée. */
       isPristine() {
+        if (this.unreadable) return this.pristineHere;
         try { return localStorage.getItem(this.PRISTINE_KEY) === '1'; } catch { return false; }
       },
 
+      pristineHere: false,
+
       setPristine(value) {
+        // Base non lue au démarrage : ne rien en dire à la prochaine ouverture.
+        if (this.unreadable) {
+          this.pristineHere = value;
+          return;
+        }
         try {
           if (value) localStorage.setItem(this.PRISTINE_KEY, '1');
           else localStorage.removeItem(this.PRISTINE_KEY);
@@ -993,12 +1213,14 @@
       handle: null,         // FileSystemFileHandle (mode fichier)
       fileId: null,         // identifiant attribué au fichier lié
       info: null,           // réponse de api/info (mode serveur)
-      base: null,           // { kind, id, label, hash, tag, syncedAt } : dernier état commun base locale / fichier
-      pending: null,        // { bytes, token } : version à écrire (la plus récente l'emporte)
+      base: null,           // { kind, id, label, hash, tag, syncedAt, stamps } : dernière version du fichier intégrée ici
+      pending: null,        // { bytes, token, stamps } : version à écrire (la plus récente l'emporte)
       pendingRemote: null,  // version du fichier à intégrer (lue au démarrage)
       wantCheck: false,
       forceRead: false,
+      refused: false,       // dernière écriture refusée sans nouvel essai possible
       invalidTag: null,
+      keptBase: null,       // comme base, pour un fichier que cet onglet n'utilise pas (choisi dans un autre…)
       running: null,
       ready: false,
       chain: Promise.resolve(),
@@ -1040,7 +1262,28 @@
       },
 
       freshBase() {
-        return { kind: this.kind, id: this.identity(), label: this.label(), hash: null, tag: null, syncedAt: null };
+        return { kind: this.kind, id: this.identity(), label: this.label(), hash: null, tag: null, syncedAt: null, stamps: null };
+      },
+
+      /** Version d'un autre onglet reprise ici : garder la plus récente des deux versions du fichier. */
+      adoptBase({ kind, id, label, hash, tag, syncedAt, stamps }) {
+        const mine = this.kind ? this.base : this.keptBase;
+        const sameFile = Boolean(mine && mine.id === id);
+        if (!hash || (sameFile && (syncedAt || '') <= (mine.syncedAt || ''))) return;
+        const theirs = { kind, id, label, hash, tag, syncedAt, stamps };
+        if (!this.kind) this.keptBase = theirs;
+        else if (sameFile) this.base = theirs;
+      },
+
+      /** Dates de la version du fichier qu'ont intégrée la base ouverte et celle d'un autre onglet : la plus ancienne des deux. */
+      commonStamps({ id, syncedAt, stamps }) {
+        const mine = this.base || this.keptBase;
+        if (!mine || !id || mine.id !== id) return null;
+        return (syncedAt || '') < (mine.syncedAt || '') ? stamps : mine.stamps;
+      },
+
+      tellTabs(message) {
+        try { this.channel?.postMessage(message); } catch {}
       },
 
       timeLabel(date = new Date()) {
@@ -1104,14 +1347,16 @@
        * navigateur (cache) et le fichier principal. Retourne
        * { bytes, fromPrimary, push, notice }.
        */
-      async prepare(cache) {
-        const cacheBase = await Storage.getItem(Storage.BASE_KEY);
-        Storage.lastToken = cacheBase?.token || null;
-        await this.open(cacheBase);
+      async prepare({ bytes: cache, record }) {
+        await this.open(record);
         const out = { bytes: cache, fromPrimary: false, push: false, notice: null };
-        if (!this.kind) { this.base = null; return out; }
-        const { token, ...stored } = cacheBase || {};
-        const sameId = Boolean(cacheBase && stored.kind === this.kind && stored.id && stored.id === this.identity());
+        const { token, known, dav, ...stored } = record || {};
+        if (!this.kind) {
+          this.base = null;
+          this.keptBase = stored.id ? stored : null;
+          return out;
+        }
+        const sameId = Boolean(record && stored.kind === this.kind && stored.id && stored.id === this.identity());
         if (sameId || (this.kind === 'server' && !this.info)) this.base = { ...stored, label: this.label() };
         else this.base = this.freshBase();
         if (!this.active()) return out;   // accès à réautoriser, serveur injoignable : la copie suffit
@@ -1126,7 +1371,7 @@
         const hasCache = Boolean(cache && cache.byteLength && WebDAV.isValidSqlite(cache));
         if (!remote.exists) {
           // Fichier neuf ou vide : on y écrira la base du navigateur.
-          this.base = { ...this.base, hash: null, tag: remote.tag };
+          this.base = { ...this.base, hash: null, tag: remote.tag, stamps: null };
           out.push = hasCache;
           return out;
         }
@@ -1137,7 +1382,7 @@
         }
         const remoteHash = await WebDAV.sha256Hex(remote.bytes);
         const useRemote = () => {
-          this.base = { ...this.base, hash: remoteHash, tag: remote.tag, syncedAt: Utils.nowIso() };
+          this.base = { ...this.base, hash: remoteHash, tag: remote.tag, syncedAt: Utils.nowIso(), stamps: check.stamps };
           this.writeMarker();
           out.bytes = remote.bytes;
           out.fromPrimary = true;
@@ -1146,13 +1391,16 @@
         if (!hasCache) return useRemote();
         const cacheHash = await WebDAV.sha256Hex(cache);
         if (cacheHash === remoteHash) {
-          this.base = { ...this.base, hash: remoteHash, tag: remote.tag, syncedAt: (sameId && this.base.syncedAt) || Utils.nowIso() };
+          this.base = { ...this.base, hash: remoteHash, tag: remote.tag, syncedAt: (sameId && this.base.syncedAt) || Utils.nowIso(), stamps: check.stamps };
           this.writeMarker();
           return out;
         }
         if (!sameId || !this.base.hash) {
           // Fichier jamais associé à cette copie : il fait foi ; la copie du
-          // navigateur est gardée dans les sauvegardes automatiques.
+          // navigateur est gardée dans les sauvegardes automatiques. C'est une autre
+          // base : la synchro l'envoyait sans rien demander par-dessus le fichier
+          // WebDAV de l'ancienne (serveur.py relancé avec un autre --fichier…).
+          WebDAV.resetSyncBaseline();
           if (!Storage.isPristine()) {
             try { await Backups.create(cache, `Avant ouverture de ${this.shortLabel()}`); } catch {}
             out.notice = 'replaced';
@@ -1163,7 +1411,7 @@
         const remoteChanged = remoteHash !== this.base.hash;
         if (!remoteChanged) {
           // Seule la copie du navigateur a avancé (écriture interrompue) : la renvoyer.
-          this.base = { ...this.base, tag: remote.tag };
+          this.base = { ...this.base, tag: remote.tag, stamps: check.stamps };
           out.push = true;
           return out;
         }
@@ -1180,10 +1428,14 @@
           try {
             this.channel = new BroadcastChannel('carnet-fichier-principal');
             this.channel.onmessage = (e) => {
-              if (e.data && e.data.type === 'written' && e.data.id === this.identity()) this.requestCheck();
+              const msg = e.data || {};
+              if (msg.type === 'written' && msg.id === this.identity()) this.requestCheck();
+              else if (msg.type === 'cached') Storage.checkTabs();
+              else if (msg.type === 'synced') WebDAV.noteSynced(msg);
             };
           } catch {}
         }
+        Storage.checkTabs(); // un autre onglet a pu enregistrer pendant le démarrage
         if (out.notice === 'replaced') {
           Utils.toast(`Base ouverte depuis ${this.shortLabel()} ; la version précédente de ce navigateur est dans Réglages → Sauvegardes.`, 'info');
         }
@@ -1230,9 +1482,9 @@
       },
 
       /** Appelée à chaque sauvegarde, jamais attendue : l'écriture se fait en arrière-plan. */
-      save(bytes, token) {
+      save(bytes, token, stamps) {
         if (!this.kind) return;
-        this.pending = { bytes, token };
+        this.pending = { bytes, token, stamps };
         this.kick();
       },
 
@@ -1292,7 +1544,11 @@
               this.forceRead = false;
               if (remote && remote.exists) await this.absorb(remote);
               else if (remote) this.onRemoteMissing(remote.tag);
-              if (this.status !== 'invalid') this.setStatus('ok');
+              // Écriture refusée (base trop grosse…) : le fichier est lisible, mais ne
+              // contient pas les dernières modifications. L'erreur reste affichée
+              // jusqu'à une écriture réussie ; ce contrôle l'effaçait en 15 secondes.
+              if (this.status !== 'invalid' && !this.refused) this.setStatus('ok');
+              else if (this.refused) this.setStatus('error');
             } catch (err) {
               this.wantCheck = true;
               if (err && err.code === 'identity') { this.info = null; continue; }
@@ -1305,15 +1561,21 @@
           const job = this.pending;
           this.pending = null;
           await Storage.lastPut;   // la copie du navigateur contient au moins cette version
+          let target = this.base?.id;
           try {
             if (this.kind === 'server') await this.ensureServerInfo();
             const hash = await WebDAV.sha256Hex(job.bytes);
+            if (!this.kind) return;
             if (hash === this.base.hash) {
               this.markSaved();
               continue;
             }
             this.setStatus('saving');
+            target = this.base.id;
             const res = await this.writeRemote(job.bytes);
+            // Autre fichier choisi, ou lien retiré, pendant l'écriture : ce qui suit
+            // décrivait l'ancien fichier comme étant le nouveau.
+            if (this.base?.id !== target) continue;
             if (res.conflict) {
               // Modifié ailleurs depuis la dernière lecture : intégrer d'abord.
               if (!this.pending) this.pending = job;
@@ -1321,15 +1583,15 @@
               this.forceRead = Boolean(res.reread);
               continue;
             }
-            this.base = { ...this.base, hash, tag: res.tag, syncedAt: Utils.nowIso() };
+            this.base = { ...this.base, hash, tag: res.tag, syncedAt: Utils.nowIso(), stamps: job.stamps };
             this.writeMarker();
-            Storage.updateBaseIf(job.token, this.base).catch(() => {});
-            if (this.channel) {
-              try { this.channel.postMessage({ type: 'written', id: this.identity() }); } catch {}
-            }
+            Storage.patchBase(job.token || Storage.lastToken, this.base).catch(() => {});
+            this.tellTabs({ type: 'written', id: this.identity() });
             this.markSaved();
           } catch (err) {
-            if (!this.pending && !(err && err.retryable === false)) this.pending = job;
+            if (this.base?.id !== target && err?.code !== 'identity') continue;
+            if (err && err.retryable === false) this.refused = true;
+            else if (!this.pending) this.pending = job;
             if (err && err.code === 'identity') { this.info = null; this.wantCheck = true; continue; }
             this.fail(err);
             return;
@@ -1345,25 +1607,29 @@
        */
       async absorb(remote) {
         const remoteHash = remote.hash || await WebDAV.sha256Hex(remote.bytes);
-        if (remoteHash === this.base.hash) {
-          // Contenu identique, fichier simplement réécrit ou touché.
-          this.base = { ...this.base, tag: remote.tag };
-          this.writeMarker();
-          if (this.status === 'invalid') this.status = 'ok';
-          return 'same';
-        }
-        const check = DB.inspectBytes(remote.bytes);
-        if (!check.ok) {
-          this.setInvalid(check.error, remote.tag);
-          return 'invalid';
+        let check = null;
+        let snap = null;
+        if (remoteHash !== this.base.hash) {
+          check = DB.inspectBytes(remote.bytes);
+          if (!check.ok) {
+            this.setInvalid(check.error, remote.tag);
+            return 'invalid';
+          }
+          snap = await this.snapshotLocal();
         }
         if (this.status === 'invalid') this.status = 'ok';
-        const snap = await this.snapshotLocal();
-        const remoteState = { hash: remoteHash, tag: remote.tag };
+        if (remoteHash === this.base.hash) {
+          // Contenu identique (fichier simplement réécrit ou touché), ou déjà intégré
+          // par la version d'un autre onglet, reprise par snapshotLocal.
+          this.base = { ...this.base, tag: remote.tag };
+          this.writeMarker();
+          return 'same';
+        }
+        const remoteState = { hash: remoteHash, tag: remote.tag, stamps: check.stamps };
         if (snap.hash === remoteHash) {
           this.base = { ...this.base, ...remoteState, syncedAt: Utils.nowIso() };
           this.writeMarker();
-          Storage.updateBaseIf(Storage.lastToken, this.base).catch(() => {});
+          Storage.patchBase(Storage.currentToken(), this.base).catch(() => {});
           return 'equal';
         }
         const label = this.shortLabel();
@@ -1389,7 +1655,7 @@
           // il fait foi ; la base locale est gardée dans les sauvegardes automatiques.
           this.base = { ...this.base, ...remoteState, syncedAt: Utils.nowIso() };
           this.writeMarker();
-          const saving = DB.loadFromUint8(remote.bytes);
+          const saving = DB.loadFromUint8(remote.bytes, { unrelated: true });
           App.afterDatabaseReplaced();
           try { await Backups.create(local, `Avant ouverture de ${label}`); } catch {}
           await saving;
@@ -1398,9 +1664,8 @@
         }
         // Les deux versions ont changé : fusion, avec copie de conflit pour une
         // note modifiée des deux côtés depuis le dernier échange.
-        const res = DB.smartMergeBytes(local, remote.bytes, this.base.syncedAt, WebDAV.config?.deviceName || 'Navigateur', 'Fichier');
-        // syncedAt conservé : la version fusionnée n'est pas encore écrite.
-        this.base = { ...this.base, ...remoteState };
+        const res = DB.smartMergeBytes(local, remote.bytes, this.base.syncedAt, WebDAV.config?.deviceName || 'Navigateur', 'Fichier', [this.base.stamps]);
+        this.base = { ...this.base, ...remoteState, syncedAt: Utils.nowIso() };
         this.writeMarker();
         const saving = DB.loadFromUint8(res.bytes);
         App.afterDatabaseReplaced();
@@ -1411,12 +1676,13 @@
         return 'merged';
       },
 
-      /** Version locale à jour (saisie en attente comprise) et son empreinte. */
+      /** Version locale à jour (saisie en attente et version d'un autre onglet comprises) et son empreinte. */
       async snapshotLocal() {
         let snap = null;
         for (let i = 0; i < 5; i++) {
           App.flushEditor();
           await Storage.flushSave();
+          await Storage.catchUp();
           const counter = Storage.changeCounter;
           const bytes = DB.exportBytes();
           const hash = await WebDAV.sha256Hex(bytes);
@@ -1428,7 +1694,7 @@
 
       /** Fichier vide ou supprimé côté serveur : y réécrire la base locale. */
       onRemoteMissing(tag) {
-        this.base = { ...this.base, hash: null, tag };
+        this.base = { ...this.base, hash: null, tag, stamps: null };
         this.writeMarker();
         if (this.status === 'invalid') this.status = 'ok';
         if (!this.pending) Storage.saveBuffer(DB.exportBytes(), { skipAutoPush: true, keepPristine: true });
@@ -1440,11 +1706,7 @@
         if (this.info) return;
         const info = await this.fetchInfo();
         if (info.unreachable) throw new TypeError('Serveur Carnet injoignable');
-        if (!info.app) {
-          const err = new Error('cette adresse ne sert plus Carnet par serveur.py');
-          err.retryable = false;
-          throw err;
-        }
+        if (!info.app) throw new Error('cette adresse ne sert plus Carnet par serveur.py');
         const changed = Boolean(this.base && this.base.id && this.base.id !== info.id);
         this.info = info;
         if (!this.base || changed) {
@@ -1560,6 +1822,7 @@
       },
 
       markSaved() {
+        this.refused = false;
         this.lastSavedAt = new Date();
         if (this.status !== 'invalid') this.setStatus('ok');
         if (!this.pending) App.updateStatus(`Enregistré · ${this.timeLabel(this.lastSavedAt)}`, 'ok');
@@ -1738,7 +2001,8 @@
         }
         const tag = `${file.lastModified}:${file.size}`;
         const bytes = file.size > 0 ? new Uint8Array(await file.arrayBuffer()) : null;
-        if (bytes && !DB.inspectBytes(bytes).ok) {
+        const check = bytes ? DB.inspectBytes(bytes) : null;
+        if (check && !check.ok) {
           Utils.toast(`${handle.name} n’est pas une base Carnet`, 'error');
           return;
         }
@@ -1755,18 +2019,16 @@
           Storage.saveBuffer(DB.exportBytes(), { skipAutoPush: true, keepPristine: true });
           Utils.toast(`Les données sont maintenant enregistrées dans ${handle.name}`, 'success');
         } else if (choice === 'file') {
-          await this.attach(handle, { hash: fileHash, tag, syncedAt: Utils.nowIso() });
-          const saving = DB.loadFromUint8(bytes, { skipAutoPush: true });
-          // Autre base : la prochaine synchro WebDAV demandera quoi faire.
-          WebDAV.resetSyncBaseline();
+          await this.attach(handle, { hash: fileHash, tag, syncedAt: Utils.nowIso(), stamps: check.stamps });
+          const saving = DB.loadFromUint8(bytes, { skipAutoPush: true, unrelated: true });
           App.state.activeNoteId = null;
           App.navigate('dashboard');
           try { await Backups.create(local, `Avant ouverture de ${handle.name}`); } catch {}
           await saving;
           Utils.toast(`${handle.name} ouvert ; l’ancienne base de ce navigateur est dans Réglages → Sauvegardes`, 'success');
         } else {
+          await this.attach(handle, { hash: fileHash, tag, syncedAt: Utils.nowIso(), stamps: check.stamps });
           const res = DB.smartMergeBytes(DB.exportBytes(), bytes, null, WebDAV.config?.deviceName || 'Navigateur', 'Fichier');
-          await this.attach(handle, { hash: fileHash, tag });
           const saving = DB.loadFromUint8(res.bytes);
           App.afterDatabaseReplaced();
           try { await Backups.create(local, `Avant fusion avec ${handle.name}`); } catch {}
@@ -1777,7 +2039,7 @@
         App.refreshStorageModal();
       },
 
-      async attach(handle, { hash = null, tag = null, syncedAt = null } = {}) {
+      async attach(handle, { hash = null, tag = null, syncedAt = null, stamps = null } = {}) {
         const id = Utils.uuid();
         await Storage.putItem(this.HANDLE_KEY, { handle, id, name: handle.name, attachedAt: Utils.nowIso() });
         this.kind = 'file';
@@ -1790,7 +2052,9 @@
         this.pendingRemote = null;
         this.wantCheck = false;
         this.forceRead = false;
-        this.base = { kind: 'file', id, label: handle.name, hash, tag, syncedAt };
+        this.refused = false;
+        this.keptBase = null;
+        this.base = { kind: 'file', id, label: handle.name, hash, tag, syncedAt, stamps };
         this.writeMarker();
         this.ready = true;
         this.startWatching();
@@ -1810,6 +2074,7 @@
         this.pending = null;
         this.pendingRemote = null;
         this.wantCheck = false;
+        this.refused = false;
         this.stopWatching();
         Storage.saveBuffer(DB.exportBytes(), { skipAutoPush: true, keepPristine: true });
         this.updateUI();
@@ -1820,7 +2085,7 @@
       /** Fichier illisible : le remplacer par la base actuelle (choix explicite). */
       overwriteInvalid() {
         if (this.status !== 'invalid') return;
-        this.base = { ...this.base, hash: null, tag: this.invalidTag };
+        this.base = { ...this.base, hash: null, tag: this.invalidTag, stamps: null };
         this.writeMarker();
         this.status = 'ok';
         this.lastError = '';
@@ -1906,9 +2171,10 @@
       IMAGE_RE: new RegExp(`!\\[([^\\]\\n]*)\\]${MD_DEST}`, 'g'),
       LINK_RE: new RegExp(`\\[([^\\]\\n]+)\\]${MD_DEST}`, 'g'),
       WIKILINK_RE: /!?\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g,
-      // Code en ligne : autant d'accents graves à la fin qu'au début. Groupes : accents,
-      // code ; une suite d'accents sans fermeture est reconnue sans groupe, et sautée.
-      INLINE_CODE_RE: /(`+)([^`\n](?:[^\n]*?[^`\n])?)\1(?!`)|`+/g,
+      // Code en ligne : fermé par la première suite d'accents graves aussi longue que
+      // celle du début. Groupes : accents, code ; une suite sans fermeture est reconnue
+      // sans groupe, et sautée.
+      INLINE_CODE_RE: /(`+)([^`\n](?:[^\n]*?[^`\n])??)\1(?!`)|`+/g,
 
       /** Forme enregistrée d'une étiquette (minuscules ; « é » en un ou deux caractères se confondent). */
       tagKey(tag) {
@@ -2551,22 +2817,23 @@
 
       /**
        * Date de modification de chaque note, tâche manuelle et dossier d'une base, et
-       * date des suppressions. Rangées à chaque échange réussi (fichier principal,
-       * WebDAV), elles disent à la fusion suivante ce que chaque côté a changé depuis
-       * (voir smartMergeBytes).
+       * date des suppressions (JSON). Rangées à chaque échange réussi (fichier
+       * principal, WebDAV, autre onglet), elles disent à la fusion suivante ce que
+       * chaque côté a changé depuis (voir smartMergeBytes).
        */
       stamps(db = this.instance) {
-        const read = (sql) => Object.fromEntries(this.allOn(db, sql).map(r => [r.id, r.at || '']));
+        const read = (columns, from) => this.allOn(db, `SELECT json_group_object(${columns}) AS j FROM ${from}`)[0].j;
         // Base ancienne, pas encore migrée : ni date des dossiers (ils recevront leur
         // date de création), ni suppressions.
         const dated = this.allOn(db, 'PRAGMA table_info(folders)').some(c => c.name === 'updated_at');
         const tombs = this.allOn(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sync_tombstones'").length > 0;
-        return {
-          notes: read('SELECT id, updated_at AS at FROM notes'),
-          tasks: read("SELECT id, updated_at AS at FROM tasks WHERE source = 'manual'"),
-          folders: read(`SELECT id, ${dated ? 'COALESCE(updated_at, created_at)' : 'created_at'} AS at FROM folders`),
-          deleted: tombs ? read("SELECT entity_type || ':' || entity_id AS id, deleted_at AS at FROM sync_tombstones") : {}
+        const parts = {
+          notes: read('id, updated_at', 'notes'),
+          tasks: read('id, updated_at', "tasks WHERE source = 'manual'"),
+          folders: read(`id, ${dated ? 'COALESCE(updated_at, created_at)' : 'created_at'}`, 'folders'),
+          deleted: tombs ? read("entity_type || ':' || entity_id, deleted_at", 'sync_tombstones') : '{}'
         };
+        return `{${Object.entries(parts).map(([k, json]) => `"${k}":${json}`).join(',')}}`;
       },
 
       async init(existingBuffer = null) {
@@ -2636,6 +2903,7 @@
       createEmpty() {
         const db = new this.SQL.Database();
         this.replaceInstance(db);
+        Storage.changeCounter++;
         this.hasFts5 = this.createSchemaOn(db);
         Storage.cancelScheduledSave();
         WebDAV.resetSyncBaseline();
@@ -2652,7 +2920,13 @@
         }
       },
 
-      loadFromUint8(uint8, { skipAutoPush = false } = {}) {
+      /**
+       * Remplace la base ouverte. unrelated : c'est une autre base (import, sauvegarde
+       * restaurée, autre fichier) ; la prochaine synchro demandera quoi faire au lieu
+       * de l'envoyer par-dessus le fichier distant. beforeSave : ce que la nouvelle base
+       * a intégré est à noter avant qu'elle soit enregistrée, pour l'être avec elle.
+       */
+      loadFromUint8(uint8, { skipAutoPush = false, unrelated = false, beforeSave = null, save = true } = {}) {
         const nextDb = new this.SQL.Database(uint8);
         try {
           this.prepareConnection(nextDb);
@@ -2665,7 +2939,12 @@
         this.replaceInstance(nextDb);
         this.detectFts5();
         Storage.cancelScheduledSave();
-        return Storage.saveBuffer(this.exportBytes(), { skipAutoPush });
+        // Un remplacement compte comme une modification : une synchro lancée avant
+        // (fichier rechargé pendant un téléchargement WebDAV…) l'aurait écrasé.
+        Storage.changeCounter++;
+        if (unrelated) WebDAV.resetSyncBaseline();
+        if (beforeSave) beforeSave();
+        return save ? Storage.saveBuffer(this.exportBytes(), { skipAutoPush }) : Promise.resolve(true);
       },
 
       detectFts5() {
@@ -4086,19 +4365,21 @@
        *   depuis la dernière synchro afin de ne jamais perdre une ligne de texte
        * - Reconstruit proprement FTS5, links, note_tags et tâches Markdown.
        *
-       * base : dates (DB.stamps) de la dernière version commune aux deux bases, ou
-       * null si elle est inconnue. Un élément dont la date n'est plus celle-là a changé
-       * de ce côté-ci. Comparer les dates à celle de la dernière synchro ne suffisait
-       * pas : une vérification sans rien à échanger la repoussait (le texte de l'autre
-       * machine, écrit avant mais reçu après, était écrasé sans copie de conflit), et
-       * la modification d'une machine dont l'horloge retarde passait pour ancienne.
+       * common : dates (DB.stamps) des versions que les deux bases ont intégrées. Un
+       * élément dont la date n'y figure pas a changé de ce côté-ci. Comparer les dates
+       * à celle de la dernière synchro (lastSyncedAt, gardé pour une base synchronisée
+       * par une version antérieure) ne suffisait pas : une vérification sans rien à
+       * échanger la repoussait (le texte de l'autre machine, écrit avant mais reçu
+       * après, était écrasé sans copie de conflit), et la modification d'une machine
+       * dont l'horloge retarde passait pour ancienne.
        */
-      smartMergeBytes(localBytes, remoteBytes, lastSyncedAt = null, deviceName = 'Local', remoteName = 'Distant', base = null) {
+      smartMergeBytes(localBytes, remoteBytes, lastSyncedAt = null, deviceName = 'Local', remoteName = 'Distant', common = []) {
         const loc = new this.SQL.Database(localBytes);
         const rem = new this.SQL.Database(remoteBytes);
         const merged = new this.SQL.Database();
-        const known = base && base.notes && base.tasks && base.folders && base.deleted ? base : null;
-        const changed = (kind, row) => known[kind][row.id] !== row.updated_at;
+        const versions = common.filter(Boolean).map(json => JSON.parse(json));
+        const known = versions.length > 0;
+        const changed = (kind, row) => versions.every(v => v[kind][row.id] !== row.updated_at);
         /** Version à garder d'un élément présent des deux côtés : celle qui a changé, sinon la plus récente. */
         const pick = (kind, l, r) => {
           if (known && changed(kind, l) !== changed(kind, r)) return changed(kind, l) ? l : r;
@@ -4145,7 +4426,7 @@
             if (!t) return false;
             if (known) {
               if (twin) return false;
-              const justDeleted = known.deleted[`${type}:${row.id}`] !== t.deleted_at;
+              const justDeleted = versions.every(v => v.deleted[`${type}:${row.id}`] !== t.deleted_at);
               if (justDeleted !== changed(kind, row)) return justDeleted;
             }
             return isDeleted(type, row.id, row.updated_at);
@@ -4446,6 +4727,7 @@
 
           merged.run('COMMIT');
           return {
+            remoteStamps: this.stamps(rem),
             bytes: merged.export(),
             stats: {
               folders: validFolderIds.size,
@@ -4480,12 +4762,25 @@
       autoPushTimer: null,
       pollTimer: null,
       pendingConflict: null,  // { remoteBytes, remoteEtag, remoteLastModified, localBytes }
+      counter: 0,             // Storage.changeCounter de la dernière version envoyée ou reçue
+      stamps: null,           // dates (DB.stamps) de la dernière version commune
+      epoch: 0,               // change quand la base ouverte est remplacée par une autre
+      keptBaseline: null,     // comme baseline(), pour un fichier que cet onglet ne synchronise pas
 
-      init() {
+      /** Réglages et état de la dernière synchro, lus avant l'ouverture de la base. */
+      load({ bytes, record }) {
         this.config = this.loadConfig();
         this.meta = this.loadMeta();
         this.logs = this.loadLogs();
+        // État rangé avec la base (Storage.putMain) ; undefined : base enregistrée par
+        // une version antérieure, qui ne le gardait que dans localStorage.
+        if (bytes && (!record || record.dav === undefined)) return;
+        const at = this.meta.lastSyncedAt; // avancée aussi par une vérification sans rien à échanger
+        this.adoptBaseline(bytes ? record.dav : null, { exact: true });
+        if (this.meta.lastSyncedAt && at > this.meta.lastSyncedAt) this.saveMeta({ lastSyncedAt: at });
+      },
 
+      init() {
         if (this.isConfigured()) {
           this.status = this.meta.lastSyncedAt ? 'synced' : 'dirty';
           this.startPolling();
@@ -4505,6 +4800,53 @@
       },
 
       /**
+       * Dernière version commune à la base locale et au fichier distant (null :
+       * inconnue). Rangée avec la base, dans la même écriture : seule dans localStorage,
+       * elle pouvait la devancer (copie locale refusée faute de place, données du site
+       * effacées), et la synchro suivante envoyait une base ancienne ou vide par-dessus
+       * le fichier distant, jugé inchangé.
+       */
+      baseline() {
+        const m = this.meta;
+        if (!m.lastSyncedHash) return this.keptBaseline;
+        return { url: this.getFileUrl(), hash: m.lastSyncedHash, etag: m.lastSyncedEtag, lastModified: m.lastSyncedLastModified, at: m.lastSyncedAt, stamps: this.stamps };
+      },
+
+      setBaseline(dav) {
+        this.keptBaseline = null;
+        this.stamps = dav?.stamps || null;
+        this.saveMeta({
+          lastSyncedEtag: dav?.etag || null,
+          lastSyncedLastModified: dav?.lastModified || null,
+          lastSyncedHash: dav?.hash || null,
+          lastSyncedAt: dav?.at || null
+        });
+      },
+
+      /**
+       * État rangé avec une version reprise ici (démarrage, autre onglet). exact : la
+       * base ouverte est cette version ; sinon les deux ont été réunies, et la plus
+       * récente des deux versions communes est retenue.
+       */
+      adoptBaseline(dav, { exact = false } = {}) {
+        const isMine = (b) => this.isConfigured() && b.url === this.getFileUrl();
+        const [best = null] = [dav, exact ? null : this.baseline()].filter(b => b && b.hash)
+          .sort((a, b) => isMine(b) - isMine(a) || (b.at || '').localeCompare(a.at || ''));
+        const usable = Boolean(best && isMine(best));
+        this.setBaseline(usable ? best : null);
+        // Synchro réglée dans un autre onglet : à rendre telle quelle à la prochaine sauvegarde.
+        if (!usable) this.keptBaseline = best;
+      },
+
+      /** Un autre onglet a synchronisé une version que celui-ci contient aussi. */
+      noteSynced({ token, dav }) {
+        if (this.syncing || !Storage.knows(token)) return;
+        this.adoptBaseline(dav);
+        if (Storage.currentToken() === token && this.status === 'dirty') this.status = 'synced';
+        this.updateUI();
+      },
+
+      /**
        * Oublie l'état de la dernière synchro : la prochaine synchro compare les
        * empreintes et demande quoi faire au lieu de pousser silencieusement la
        * base locale par-dessus le fichier distant (base vidée, import,
@@ -4512,9 +4854,36 @@
        */
       resetSyncBaseline() {
         this.pendingConflict = null;
-        this.saveMeta({ lastSyncedEtag: null, lastSyncedLastModified: null, lastSyncedHash: null, lastSyncedAt: null });
+        this.epoch++;
+        this.setBaseline(null);
+        Storage.patchBase(Storage.lastToken, { dav: null }).catch(() => {});
         if (this.isConfigured() && this.status !== 'syncing') this.status = 'dirty';
         this.updateUI();
+      },
+
+      /** Version locale à échanger, son empreinte et ses dates, et le jeton de sa sauvegarde. */
+      async snapshot() {
+        this.counter = Storage.changeCounter;
+        const local = { bytes: DB.exportBytes(), stamps: DB.stamps(), token: Storage.currentToken(), epoch: this.epoch };
+        local.hash = await this.sha256Hex(local.bytes);
+        return local;
+      },
+
+      /** Le fichier distant et la base locale ont été échangés : retenir cette version commune. */
+      agree(remote, local) {
+        this.pendingConflict = null;
+        // Base remplacée par une autre pendant le transfert (import, restauration) :
+        // elle passait pour synchronisée, puis écrasait le fichier distant.
+        if (local.epoch !== this.epoch) {
+          this.status = 'dirty';
+          return;
+        }
+        this.setBaseline({ etag: remote.etag, lastModified: remote.lastModified, hash: local.hash, at: Utils.nowIso(), stamps: local.stamps });
+        this.status = 'synced';
+        if (!local.token) return; // sauvegarde en attente : elle emportera cet état
+        const dav = this.baseline();
+        Storage.patchBase(local.token, { dav }).catch(() => {});
+        Primary.tellTabs({ type: 'synced', token: local.token, dav });
       },
 
       defaultConfig() {
@@ -4621,6 +4990,7 @@
 
       saveMeta(patch = {}) {
         this.meta = { ...this.meta, ...patch };
+        if (Storage.unreadable) return; // l'état gardé concerne la base non lue
         try {
           localStorage.setItem(this.META_KEY, JSON.stringify(this.meta));
         } catch {}
@@ -4927,7 +5297,7 @@
        * - Télécharge si seul le distant a changé (avec sauvegarde locale pré-synchro)
        * - Détecte et résout tout conflit sans jamais écraser silencieusement.
        */
-      async sync({ mode = 'manual', silent = false } = {}) {
+      async sync({ mode = 'manual', silent = false, attempt = 0 } = {}) {
         if (!this.isConfigured()) {
           if (!silent) App.openWebDavModal();
           return;
@@ -4943,8 +5313,15 @@
         this.status = 'syncing';
         this.updateUI();
         clearTimeout(this.autoPushTimer);
-        let startCounter = Storage.changeCounter;
         let rescheduleAfter = false;
+        let restart = false;
+        // La base ouverte a changé pendant l'échange (saisie, version d'un autre onglet
+        // ou du fichier de données) : recommencer avec elle avant de parler de conflit.
+        const outdated = () => {
+          App.flushEditor();
+          restart = attempt < 2 && Storage.changeCounter !== this.counter;
+          return restart;
+        };
 
         try {
           // Enregistre d'abord la saisie en cours et la sauvegarde locale différée.
@@ -4952,10 +5329,11 @@
           // échouait, les dernières modifications n'atteignaient jamais IndexedDB.
           App.flushEditor();
           await Storage.flushSave({ skipAutoPush: true });
-          startCounter = Storage.changeCounter;
+          await Storage.catchUp();
 
-          const localBytes = DB.exportBytes();
-          const localHash = await this.sha256Hex(localBytes);
+          const local = await this.snapshot();
+          const localBytes = local.bytes;
+          const localHash = local.hash;
           const localChanged = !this.meta.lastSyncedHash || localHash !== this.meta.lastSyncedHash;
           // Base vierge jamais modifiée : on ne la pousse jamais par-dessus un fichier distant existant.
           const pristine = Storage.isPristine();
@@ -4977,15 +5355,7 @@
           }
 
           if (mode === 'force_push') {
-            const up = await this.uploadRemote(this.config, localBytes, null);
-            this.saveMeta({
-              lastSyncedEtag: up.etag || null,
-              lastSyncedLastModified: up.lastModified || null,
-              lastSyncedHash: localHash,
-              lastSyncedAt: Utils.nowIso()
-            });
-            this.pendingConflict = null;
-            this.status = 'synced';
+            this.agree(await this.uploadRemote(this.config, localBytes, null), local);
             this.addLog('ok', `Push forcé réussi (${Utils.formatBytes(localBytes.byteLength)})`);
             Utils.toast('Base locale envoyée sur WebDAV', 'success');
             return;
@@ -4996,15 +5366,7 @@
 
           // Cas A : Fichier distant inexistant -> premier envoi
           if (!head.exists) {
-            const up = await this.uploadRemote(this.config, localBytes, null);
-            this.saveMeta({
-              lastSyncedEtag: up.etag || null,
-              lastSyncedLastModified: up.lastModified || null,
-              lastSyncedHash: localHash,
-              lastSyncedAt: Utils.nowIso()
-            });
-            this.pendingConflict = null;
-            this.status = 'synced';
+            this.agree(await this.uploadRemote(this.config, localBytes, null), local);
             this.addLog('ok', `Base initialisée sur WebDAV (${Utils.formatBytes(localBytes.byteLength)})`);
             if (!silent) Utils.toast('Base publiée sur WebDAV', 'success');
             return;
@@ -5027,14 +5389,7 @@
               const remHash = await this.sha256Hex(prefetchedRemote.bytes);
               if (remHash === localHash) {
                 // Contenu strictement identique !
-                this.saveMeta({
-                  lastSyncedEtag: prefetchedRemote.etag || head.etag || null,
-                  lastSyncedLastModified: prefetchedRemote.lastModified || head.lastModified || null,
-                  lastSyncedHash: localHash,
-                  lastSyncedAt: Utils.nowIso()
-                });
-                this.pendingConflict = null;
-                this.status = 'synced';
+                this.agree({ etag: prefetchedRemote.etag || head.etag, lastModified: prefetchedRemote.lastModified || head.lastModified }, local);
                 this.addLog('info', 'Déjà à jour (empreintes SHA-256 identiques)');
                 if (!silent) Utils.toast('Déjà synchronisé', 'info');
                 return;
@@ -5045,6 +5400,8 @@
 
           // Cas B1 : Aucun changement local ni distant
           if (!localChanged && !remoteChanged) {
+            // Dernière synchro faite par une version antérieure : dates à compléter.
+            if (!this.stamps) this.agree({ etag: head.etag || this.meta.lastSyncedEtag, lastModified: head.lastModified || this.meta.lastSyncedLastModified }, local);
             this.saveMeta({ lastSyncedAt: Utils.nowIso() });
             this.pendingConflict = null;
             this.status = 'synced';
@@ -5055,42 +5412,21 @@
           // Cas B2 : Seul le local a changé -> Push protégé par If-Match
           if (localChanged && !remoteChanged && !pristine) {
             const up = await this.uploadRemote(this.config, localBytes, this.meta.lastSyncedEtag);
-            if (up.preconditionFailed) {
-              // Un autre poste a poussé entre HEAD et PUT -> passer en flux de conflit
-              const dl = await this.downloadRemote(this.config);
-              if (!dl.bytes || !this.isValidSqlite(dl.bytes)) {
-                throw new Error('Le fichier distant WebDAV a changé et n’est pas une base SQLite 3 valide.');
-              }
-              App.flushEditor();
-              await this.handleConflict(DB.exportBytes(), dl.bytes, dl.etag, dl.lastModified, { silent });
+            if (!up.preconditionFailed) {
+              this.agree(up, local);
+              this.addLog('ok', `Modifications envoyées (${Utils.formatBytes(localBytes.byteLength)})`);
+              if (!silent) Utils.toast('Synchronisation envoyée vers WebDAV', 'success');
               return;
             }
-            this.saveMeta({
-              lastSyncedEtag: up.etag || null,
-              lastSyncedLastModified: up.lastModified || null,
-              lastSyncedHash: localHash,
-              lastSyncedAt: Utils.nowIso()
-            });
-            this.pendingConflict = null;
-            this.status = 'synced';
-            this.addLog('ok', `Modifications envoyées (${Utils.formatBytes(localBytes.byteLength)})`);
-            if (!silent) Utils.toast('Synchronisation envoyée vers WebDAV', 'success');
-            return;
+            // Un autre poste a poussé entre HEAD et PUT : comparer avec sa version.
+            prefetchedRemote = null;
           }
 
           // Télécharger la version distante si pas encore fait
           const dl = prefetchedRemote || await this.downloadRemote(this.config);
           if (!dl.bytes || dl.bytes.byteLength === 0) {
             // Fichier distant vide -> pousser le local
-            const up = await this.uploadRemote(this.config, localBytes, null);
-            this.saveMeta({
-              lastSyncedEtag: up.etag || null,
-              lastSyncedLastModified: up.lastModified || null,
-              lastSyncedHash: localHash,
-              lastSyncedAt: Utils.nowIso()
-            });
-            this.pendingConflict = null;
-            this.status = 'synced';
+            this.agree(await this.uploadRemote(this.config, localBytes, null), local);
             this.addLog('ok', `Fichier distant vide remplacé par la base locale (${Utils.formatBytes(localBytes.byteLength)})`);
             return;
           }
@@ -5101,14 +5437,7 @@
 
           // Si les octets sont identiques malgré un ETag renouvelé
           if (remoteHash === localHash) {
-            this.saveMeta({
-              lastSyncedEtag: dl.etag || head.etag || null,
-              lastSyncedLastModified: dl.lastModified || head.lastModified || null,
-              lastSyncedHash: localHash,
-              lastSyncedAt: Utils.nowIso()
-            });
-            this.pendingConflict = null;
-            this.status = 'synced';
+            this.agree({ etag: dl.etag || head.etag, lastModified: dl.lastModified || head.lastModified }, local);
             if (!silent) Utils.toast('Déjà à jour', 'info');
             return;
           }
@@ -5116,7 +5445,7 @@
           // Cas B3 : Seul le distant a changé (ou base locale vierge) -> Pull transparent,
           // sauf si l'utilisateur a modifié la base pendant le transfert.
           if (!localChanged || pristine) {
-            const applied = await this.applyRemoteBytes(localBytes, dl.bytes, dl.etag || head.etag, dl.lastModified || head.lastModified, 'Pull automatique WebDAV', startCounter);
+            const applied = await this.applyRemoteBytes(localBytes, dl.bytes, dl.etag || head.etag, dl.lastModified || head.lastModified, 'Pull automatique WebDAV', true);
             if (applied) {
               this.addLog('ok', `Mise à jour distante récupérée (${Utils.formatBytes(dl.bytes.byteLength)})`);
               Utils.toast('Modifications d’une autre machine récupérées', 'success');
@@ -5125,7 +5454,7 @@
           }
 
           // Cas B4 : Local ET Distant ont changé -> Conflit !
-          App.flushEditor();
+          if (outdated()) return;
           await this.handleConflict(DB.exportBytes(), dl.bytes, dl.etag || head.etag, dl.lastModified || head.lastModified, { silent });
         } catch (err) {
           const msg = this.classifyFetchError(err);
@@ -5137,7 +5466,9 @@
           this.syncing = false;
           // Modifications faites pendant le transfert : elles ne sont pas dans
           // ce qui vient d'être envoyé, on reprogramme un envoi.
-          if (Storage.changeCounter !== startCounter && this.status === 'synced') {
+          if (restart) {
+            this.status = 'dirty';
+          } else if (Storage.changeCounter !== this.counter && this.status === 'synced') {
             this.status = 'dirty';
             rescheduleAfter = true;
           }
@@ -5145,36 +5476,28 @@
           if (rescheduleAfter) this.scheduleAutoPush();
           if (this.status === 'synced') Backups.maybeRemoteCopy();
         }
+        if (restart) await this.sync({ mode, silent, attempt: attempt + 1 });
       },
 
       /**
-       * Remplace la base locale par la version distante. Si guardCounter est
-       * fourni et qu'une modification locale est survenue depuis, rien n'est
+       * Remplace la base locale par la version distante. Avec guard, si une
+       * modification locale est survenue depuis le début de la synchro, rien n'est
        * appliqué et la fonction retourne false (l'appelant bascule en conflit).
        */
-      async applyRemoteBytes(prevLocalBytes, remoteBytes, etag, lastModified, reason, guardCounter = null) {
+      async applyRemoteBytes(prevLocalBytes, remoteBytes, etag, lastModified, reason, guard = false) {
         const remHash = await this.sha256Hex(remoteBytes);
         await Storage.savePreSyncSnapshot(prevLocalBytes, reason);
         App.flushEditor();
-        if (guardCounter !== null && Storage.changeCounter !== guardCounter) {
-          return false;
-        }
-        const saving = DB.loadFromUint8(remoteBytes, { skipAutoPush: true });
-        Storage.setPristine(false);
-        this.saveMeta({
-          lastSyncedEtag: etag || null,
-          lastSyncedLastModified: lastModified || null,
-          lastSyncedHash: remHash,
-          lastSyncedAt: Utils.nowIso()
+        if (guard && Storage.changeCounter !== this.counter) return false;
+        const saving = DB.loadFromUint8(remoteBytes, {
+          skipAutoPush: true,
+          beforeSave: () => this.setBaseline({ etag, lastModified, hash: remHash, at: Utils.nowIso(), stamps: DB.stamps() })
         });
+        this.counter = Storage.changeCounter;
+        Storage.setPristine(false);
         this.pendingConflict = null;
         this.status = 'synced';
-        // Vérifier que la note active existe toujours
-        if (App.state.activeNoteId && !DB.get('SELECT id FROM notes WHERE id = ?', [App.state.activeNoteId])) {
-          App.state.activeNoteId = null;
-          if (App.state.view === 'note') App.state.view = 'dashboard';
-        }
-        App.renderAll();
+        App.afterDatabaseReplaced();
         await saving;
         return true;
       },
@@ -5213,14 +5536,13 @@
         this.status = 'syncing';
         this.updateUI();
         let retry = false;
-        let startCounter = Storage.changeCounter;
 
         try {
           // Version locale relue maintenant : les modifications faites après
           // l'apparition du conflit (modale « Décider plus tard ») étaient perdues.
+          const remoteHash = await this.sha256Hex(conflict.remoteBytes);
           App.flushEditor();
           await Storage.flushSave({ skipAutoPush: true });
-          startCounter = Storage.changeCounter;
 
           if (choice === 'merge') {
             const freshLocal = DB.exportBytes();
@@ -5228,27 +5550,30 @@
               freshLocal,
               conflict.remoteBytes,
               this.meta.lastSyncedAt,
-              this.config.deviceName || 'Local'
+              this.config.deviceName || 'Local',
+              'Distant',
+              [this.stamps]
             );
-            const saving = DB.loadFromUint8(res.bytes, { skipAutoPush: true });
+            // La base fusionnée a intégré la version distante, même si son envoi échoue :
+            // le noter avec elle évite de tout refusionner à la synchro suivante.
+            const saving = DB.loadFromUint8(res.bytes, {
+              skipAutoPush: true,
+              beforeSave: () => this.setBaseline({
+                etag: conflict.remoteEtag, lastModified: conflict.remoteLastModified, hash: remoteHash, at: Utils.nowIso(), stamps: res.remoteStamps
+              })
+            });
+            const merging = this.snapshot(); // prise maintenant : ce qui suit laisse le temps d'écrire
             Storage.setPristine(false);
+            App.closeModal('conflict');
+            App.afterDatabaseReplaced();
             await Storage.savePreSyncSnapshot(freshLocal, 'Avant fusion intelligente WebDAV');
             await saving;
-            App.closeModal('conflict');
-            App.renderAll();
-            const mergedHash = await this.sha256Hex(res.bytes);
+            const merged = await merging;
             // If-Match sur l'ETag fusionné : si un autre poste a poussé entre-temps,
             // on refusionne au lieu d'écraser son envoi.
-            const up = await this.uploadRemote(this.config, res.bytes, conflict.remoteEtag);
+            const up = await this.uploadRemote(this.config, merged.bytes, conflict.remoteEtag);
             if (up.preconditionFailed) { retry = true; return; }
-            this.saveMeta({
-              lastSyncedEtag: up.etag || null,
-              lastSyncedLastModified: up.lastModified || null,
-              lastSyncedHash: mergedHash,
-              lastSyncedAt: Utils.nowIso()
-            });
-            this.pendingConflict = null;
-            this.status = 'synced';
+            this.agree(up, merged);
             const copyMsg = res.stats.conflictCopies > 0
               ? ` (${res.stats.conflictCopies} copie(s) de conflit créée(s))`
               : '';
@@ -5266,18 +5591,10 @@
             App.closeModal('conflict');
             Utils.toast('Version distante appliquée (instantané local conservé)', 'success');
           } else if (choice === 'local') {
-            const freshLocal = DB.exportBytes();
-            const localHash = await this.sha256Hex(freshLocal);
-            const up = await this.uploadRemote(this.config, freshLocal, conflict.remoteEtag);
+            const local = await this.snapshot();
+            const up = await this.uploadRemote(this.config, local.bytes, conflict.remoteEtag);
             if (up.preconditionFailed) { retry = true; return; }
-            this.saveMeta({
-              lastSyncedEtag: up.etag || null,
-              lastSyncedLastModified: up.lastModified || null,
-              lastSyncedHash: localHash,
-              lastSyncedAt: Utils.nowIso()
-            });
-            this.pendingConflict = null;
-            this.status = 'synced';
+            this.agree(up, local);
             this.addLog('ok', 'Conflit résolu : version locale envoyée sur WebDAV');
             App.closeModal('conflict');
             Utils.toast('Version locale publiée sur WebDAV', 'success');
@@ -5297,7 +5614,7 @@
             this.addLog('warn', 'Le fichier distant a encore changé pendant la résolution — nouvelle synchronisation.');
             Utils.toast('Le fichier distant a changé entre-temps : nouvelle synchronisation…', 'warn');
             setTimeout(() => this.sync({ mode: 'manual', silent: false }), 0);
-          } else if (Storage.changeCounter !== startCounter && this.status === 'synced') {
+          } else if (Storage.changeCounter !== this.counter && this.status === 'synced') {
             // Saisie faite pendant l'envoi (la fenêtre est déjà fermée) : pendant
             // la résolution, l'envoi automatique est ignoré ; sans cette reprise,
             // elle restait sur ce poste avec un état « synchronisé » trompeur.
@@ -5315,20 +5632,9 @@
           Utils.toast('Aucun instantané pré-synchro disponible', 'warn');
           return;
         }
-        try {
-          await DB.loadFromUint8(new Uint8Array(buf), { skipAutoPush: true });
-        } catch (err) {
-          Utils.toast(`Instantané illisible : ${err.message}`, 'error');
-          return;
+        if (await Backups.replaceWith(buf, 'Avant restauration de l’instantané pré-synchro', 'Instantané illisible')) {
+          Utils.toast('Instantané pré-synchro restauré ; la base précédente est dans Réglages → Sauvegardes', 'success');
         }
-        Storage.setPristine(false);
-        // La prochaine synchro demandera quoi faire au lieu d'écraser silencieusement
-        // le fichier distant avec l'instantané restauré.
-        this.resetSyncBaseline();
-        App.state.activeNoteId = null;
-        App.closeModal();
-        App.navigate('dashboard');
-        Utils.toast('Instantané pré-synchro restauré en local', 'success');
       },
 
       updateUI() {
@@ -5435,8 +5741,10 @@
         const savedAt = Utils.nowIso();
         // Suffixe unique : deux copies de la même milliseconde partageaient la clé.
         const key = `auto_backup_${savedAt}_${Utils.uuid().slice(0, 8)}`;
+        // Lecture stricte : un index illisible passait pour vide, et la nouvelle copie
+        // y remplaçait toutes les précédentes.
+        let idx = (await Storage.readItems([this.INDEX_KEY]))[0] || [];
         await Storage.putItem(key, bytes);
-        let idx = await this.list();
         idx.unshift({ key, savedAt, size: bytes.byteLength, reason });
         const keep = Math.max(1, parseInt(Prefs.get('backupKeep'), 10) || 10);
         const removed = idx.slice(keep);
@@ -5471,23 +5779,30 @@
           Utils.toast('Sauvegarde introuvable', 'error');
           return;
         }
-        App.flushEditor();
-        App.pendingEditorSave = null;
+        if (await this.replaceWith(bytes, 'Avant restauration', 'Sauvegarde illisible')) Utils.toast('Sauvegarde restaurée en local', 'success');
+      },
+
+      /** Remplace la base ouverte par une copie gardée ; l'actuelle, saisie en cours comprise, est d'abord sauvegardée. */
+      async replaceWith(bytes, reason, failure) {
+        App.commitPendingTitle();
         await Storage.flushSave({ skipAutoPush: true });
-        if (DB.instance) await this.create(DB.exportBytes(), 'Avant restauration');
         try {
-          await DB.loadFromUint8(new Uint8Array(bytes), { skipAutoPush: true });
+          await this.create(DB.exportBytes(), reason);
         } catch (err) {
-          Utils.toast(`Sauvegarde illisible : ${err.message}`, 'error');
-          return;
+          Utils.toast(`Rien n’a été remplacé : la base actuelle n’a pas pu être copiée dans les sauvegardes (${err.message || err.name})`, 'error');
+          return false;
+        }
+        try {
+          await DB.loadFromUint8(new Uint8Array(bytes), { skipAutoPush: true, unrelated: true });
+        } catch (err) {
+          Utils.toast(`${failure} : ${err.message}`, 'error');
+          return false;
         }
         Storage.setPristine(false);
-        // La prochaine synchro demandera quoi faire au lieu d'écraser le fichier distant.
-        WebDAV.resetSyncBaseline();
         App.state.activeNoteId = null;
         App.closeModal();
         App.navigate('dashboard');
-        Utils.toast('Sauvegarde restaurée en local', 'success');
+        return true;
       },
 
       async download(key, savedAt) {
@@ -6084,19 +6399,51 @@
         if (fn) fn();
       },
 
+      /** Bouton ajouté à l'écran de démarrage. */
+      bootButton(label, onClick) {
+        const btn = document.createElement('button');
+        btn.className = 'mt-4 px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 text-xs font-medium';
+        btn.textContent = label;
+        btn.onclick = onClick;
+        document.getElementById('boot-screen').appendChild(btn);
+        return btn;
+      },
+
+      /** Base de ce navigateur illisible, sans fichier pour la remplacer : attendre un choix. */
+      confirmUnreadable() {
+        const status = document.getElementById('boot-status');
+        document.querySelector('#boot-screen .animate-spin')?.classList.add('hidden');
+        status.innerHTML = `<span class="text-rose-600 dark:text-rose-400">La base enregistrée dans ce navigateur n’a pas pu être lue (${Utils.esc(Storage.unreadable.message || Storage.unreadable.name)}). Elle n’a pas été modifiée.</span>`;
+        return new Promise((resolve) => {
+          this.bootButton('Réessayer', () => location.reload());
+          this.bootButton('Continuer avec une base vide, sans rien enregistrer dans ce navigateur', resolve);
+        });
+      },
+
       async boot() {
         let saved = null;
         try {
           this.syncThemeButton();
-          saved = await Storage.loadBuffer();
+          let main = { bytes: null, record: null };
+          try {
+            main = await Storage.loadMain();
+          } catch (err) {
+            Storage.unreadable = err;
+          }
+          saved = main.bytes;
+          Storage.lastToken = main.record?.token || null;
+          Storage.adopt(main.record || {});
+          WebDAV.load(main);
           await DB.loadEngine();
           // Fichier de données (serveur.py ou fichier lié) : il fait foi ; la copie
           // du navigateur ne sert que s'il est inaccessible ou en retard sur elle.
           document.getElementById('boot-status').textContent = 'Lecture du fichier de données';
-          const start = await Primary.prepare(saved);
+          const start = await Primary.prepare(main);
+          if (Storage.unreadable && !start.fromPrimary) await this.confirmUnreadable();
           saved = start.bytes;
           await DB.init(start.bytes);
           if (start.fromPrimary) await Storage.saveBuffer(DB.exportBytes(), { skipAutoPush: true });
+          else if (Storage.lastToken) Storage.rememberVersion(Storage.lastToken, DB.stamps());
           DB.all('SELECT id FROM folders WHERE depth <= 2').forEach(f => this.state.expandedFolders.add(f.id));
           WebDAV.init();
           this.bindGlobalEvents();
@@ -6111,6 +6458,9 @@
           Reminders.start();
           this.registerServiceWorker();
           Primary.start(start);
+          if (Storage.unreadable && start.fromPrimary) {
+            Utils.toast(`La copie de ce navigateur n’a pas pu être lue : les notes ne sont enregistrées que dans ${Primary.shortLabel()}.`, 'warn');
+          }
           // Corbeille : notes supprimées depuis plus de 30 jours détruites au
           // démarrage, puis toutes les heures (l'onglet peut rester ouvert).
           this.purgeExpiredTrash();
@@ -6126,15 +6476,11 @@
           document.getElementById('boot-status').innerHTML = `<span class="text-rose-600 dark:text-rose-400">Erreur : ${Utils.esc(err.message)}</span>`;
           // Base locale illisible : sans issue, l'application restait bloquée sur cet écran.
           if (saved && DB.SQL) {
-            const btn = document.createElement('button');
-            btn.className = 'mt-4 px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 text-xs font-medium';
-            btn.textContent = 'Télécharger la base illisible puis repartir d’une base neuve';
-            btn.onclick = async () => {
+            this.bootButton('Télécharger la base illisible puis repartir d’une base neuve', async () => {
               Storage.downloadBlob(new Blob([saved], { type: 'application/x-sqlite3' }), 'carnet-illisible.sqlite');
               await Storage.putItem(Storage.KEY, new Uint8Array(0));
               location.reload();
-            };
-            document.getElementById('boot-screen').appendChild(btn);
+            });
           }
         }
       },
@@ -6170,9 +6516,8 @@
             if (!check.ok) throw new Error(`ce n’est pas une base Carnet (${check.error}).`);
             await Storage.flushSave();
             try { await Backups.create(DB.exportBytes(), `Avant import de ${file.name}`); } catch {}
-            await DB.loadFromUint8(uint8);
             // Ne pas écraser silencieusement le fichier WebDAV partagé avec la base importée.
-            WebDAV.resetSyncBaseline();
+            await DB.loadFromUint8(uint8, { unrelated: true });
             this.state.activeNoteId = null;
             this.navigate('dashboard');
             Utils.toast(`Base « ${file.name} » importée`, 'success');
@@ -6248,14 +6593,20 @@
         });
         // Fermeture / mise en arrière-plan de l'onglet : écrire tout de suite ce qui
         // attend encore un délai (frappe < 450 ms, sauvegarde < 400 ms), sinon perdu.
+        // Un titre modifié compris : les [[liens]] entrants gardaient sinon l'ancien,
+        // et devenaient des liens brisés à l'ouverture suivante.
         const flushAll = () => {
-          this.flushEditor();
+          this.commitPendingTitle();
           Storage.flushSave();
         };
         window.addEventListener('pagehide', flushAll);
         document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'hidden') flushAll();
-          else Primary.requestCheck();
+          if (document.visibilityState === 'hidden') {
+            flushAll();
+          } else {
+            Primary.requestCheck();
+            Storage.checkTabs();
+          }
         });
 
         cmdInput.addEventListener('keydown', (e) => {
@@ -9503,8 +9854,7 @@ respond @options 204`
         if (discBtn) {
           discBtn.addEventListener('click', () => {
             WebDAV.saveConfig({ ...WebDAV.defaultConfig(), folderUrl: '', username: '', password: '' });
-            WebDAV.saveMeta({ lastSyncedEtag: null, lastSyncedLastModified: null, lastSyncedHash: null, lastSyncedAt: null });
-            WebDAV.pendingConflict = null;
+            WebDAV.resetSyncBaseline();
             this.closeModal();
             Utils.toast('Configuration WebDAV effacée', 'info');
           });
@@ -10235,6 +10585,7 @@ respond @options 204`
 
       /** Base remplacée sous l'interface (fichier rechargé ou fusionné) : rafraîchir l'affichage. */
       afterDatabaseReplaced() {
+        if (!Primary.ready) return; // démarrage : le premier affichage suivra
         if (this.state.activeNoteId && !DB.get('SELECT id FROM notes WHERE id = ?', [this.state.activeNoteId])) {
           this.state.activeNoteId = null;
           if (this.state.view === 'note') this.state.view = 'dashboard';
@@ -10244,9 +10595,10 @@ respond @options 204`
 
       /** Ctrl+S : enregistre tout de suite et dit où. */
       async saveNow() {
-        await Storage.saveBuffer(DB.exportBytes());
+        const cached = await Storage.saveBuffer(DB.exportBytes());
         if (!Primary.kind) {
-          Utils.toast('Base enregistrée dans ce navigateur', 'success');
+          if (cached) Utils.toast('Base enregistrée dans ce navigateur', 'success');
+          else Utils.toast('Enregistrement refusé par ce navigateur (espace insuffisant ?) : exportez la base ou choisissez un fichier de données', 'error');
           return;
         }
         await Primary.flush();
