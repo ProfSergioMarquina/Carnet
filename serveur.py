@@ -236,8 +236,11 @@ class Coffre:
         if self.sauvegardes is None:
             return
         maintenant = time.time()
-        if self.derniere_copie and maintenant - self.derniere_copie < self.intervalle_min * 60:
+        # Horloge reculée entre-temps : plus aucune copie n'était faite avant que
+        # l'heure de la précédente soit de nouveau atteinte.
+        if self.derniere_copie and 0 <= maintenant - self.derniere_copie < self.intervalle_min * 60:
             return
+        temporaire = None
         try:
             self.sauvegardes.mkdir(parents=True, exist_ok=True)
             horodatage = datetime.now().strftime('%Y%m%d-%H%M%S')
@@ -246,12 +249,21 @@ class Coffre:
             while cible.exists():
                 numero += 1
                 cible = self.sauvegardes / '{}-{}-{}.sqlite'.format(self.chemin.stem, horodatage, numero)
-            shutil.copy2(str(self.chemin), str(cible))
+            # Nom provisoire jusqu'à la fin : interrompue ou faite sur un disque plein,
+            # une copie tronquée comptait parmi celles à garder et chassait les bonnes.
+            temporaire = cible.with_name(cible.name + '.tmp')
+            shutil.copy2(str(self.chemin), str(temporaire))
+            remplacer(str(temporaire), cible)
             self.derniere_copie = maintenant
             self.elaguer()
             journal('Copie de sécurité : {}'.format(cible.name))
         except OSError as err:
             journal('Copie de sécurité impossible : {}'.format(err))
+            if temporaire is not None:
+                try:
+                    temporaire.unlink()
+                except OSError:
+                    pass
 
     def elaguer(self):
         # Ordre chronologique : horodatage, puis numéro. Le tri des noms plaçait
@@ -325,6 +337,11 @@ class Gestionnaire(BaseHTTPRequestHandler):
     def erreur(self, code, message, entetes=None):
         self.repondre_json(code, {'erreur': message}, entetes)
 
+    def panne_disque(self, action, err, entetes):
+        """Fichier verrouillé par un autre programme, disque débranché ou plein…"""
+        journal('{} de {} impossible : {}'.format(action, self.coffre.chemin, err))
+        self.erreur(503, '{} du fichier impossible : {}'.format(action, err.strerror or err), entetes)
+
     def log_message(self, format, *args):
         pass  # journal discret : seules les erreurs utiles sont affichées (log_request)
 
@@ -363,6 +380,33 @@ class Gestionnaire(BaseHTTPRequestHandler):
         return (self.headers.get('Host') or '').strip().lower() in autorises
 
     def traiter(self):
+        try:
+            self.corps_a_lire = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            self.corps_a_lire = 0
+        self.aiguiller()
+        if self.corps_a_lire > 0:
+            self.ignorer_corps()
+
+    def ignorer_corps(self):
+        """Reçoit, sans le garder, le contenu d'une requête refusée avant sa lecture.
+
+        Fermer la connexion pendant l'envoi le coupe brutalement : un client qui
+        s'arrête à cette erreur ne lit pas la réponse, et croit le serveur arrêté au
+        lieu de donner le motif du refus (base trop volumineuse, autre fichier…).
+        """
+        limite = time.monotonic() + 30
+        try:
+            self.connection.settimeout(5)
+            while self.corps_a_lire > 0 and time.monotonic() < limite:
+                bloc = self.rfile.read1(min(self.corps_a_lire, 1 << 20))
+                if not bloc:
+                    break
+                self.corps_a_lire -= len(bloc)
+        except OSError:
+            pass
+
+    def aiguiller(self):
         # Protection contre le « DNS rebinding » : un site malveillant ne peut pas
         # se faire passer pour 127.0.0.1 afin de lire ou modifier vos notes.
         if not self.hote_valide():
@@ -414,12 +458,17 @@ class Gestionnaire(BaseHTTPRequestHandler):
     def lire_base(self):
         entetes = {'X-Carnet-Id': self.coffre.ident}
         donnees = None
-        with self.coffre.verrou:
-            if self.command == 'HEAD':
-                etag, taille = self.coffre.etat()
-            else:
-                donnees, etag = self.coffre.lire()
-                taille = len(donnees) if donnees else 0
+        try:
+            with self.coffre.verrou:
+                if self.command == 'HEAD':
+                    etag, taille = self.coffre.etat()
+                else:
+                    donnees, etag = self.coffre.lire()
+                    taille = len(donnees) if donnees else 0
+        except OSError as err:
+            # La connexion était coupée sans réponse : la page croyait le serveur arrêté.
+            self.panne_disque('Lecture', err, entetes)
+            return
         if etag is None:
             self.erreur(404, 'Aucune base enregistrée pour le moment', entetes)
             return
@@ -449,6 +498,7 @@ class Gestionnaire(BaseHTTPRequestHandler):
                 break
             morceaux.append(bloc)
             reste -= len(bloc)
+        self.corps_a_lire = reste
         return b''.join(morceaux)
 
     def ecrire_base(self):
@@ -485,30 +535,31 @@ class Gestionnaire(BaseHTTPRequestHandler):
         si_aucun = self.headers.get('If-None-Match')
         refuse = False
         etag = None
-        erreur_disque = None
+        panne = None
+        action = 'Lecture'
         with self.coffre.verrou:
-            # Empreinte relue sur le disque : le fichier a pu être modifié par un
-            # autre programme (synchronisation Nextcloud, Dropbox…).
-            actuel, _ = self.coffre.etat(recalculer=True)
-            if si_correspond is not None:
-                attendus = liste_etags(si_correspond)
-                refuse = actuel is None or ('*' not in attendus and actuel not in attendus)
-            if not refuse and si_aucun is not None and actuel is not None:
-                exclus = liste_etags(si_aucun)
-                refuse = '*' in exclus or actuel in exclus
-            if not refuse:
-                try:
+            try:
+                # Empreinte relue sur le disque : le fichier a pu être modifié par un
+                # autre programme (synchronisation Nextcloud, Dropbox…).
+                actuel, _ = self.coffre.etat(recalculer=True)
+                if si_correspond is not None:
+                    attendus = liste_etags(si_correspond)
+                    refuse = actuel is None or ('*' not in attendus and actuel not in attendus)
+                if not refuse and si_aucun is not None and actuel is not None:
+                    exclus = liste_etags(si_aucun)
+                    refuse = '*' in exclus or actuel in exclus
+                if not refuse:
+                    action = 'Écriture'
                     etag = self.coffre.ecrire(donnees)
-                except OSError as err:
-                    erreur_disque = err
+            except OSError as err:
+                panne = err
+        if panne is not None:
+            self.panne_disque(action, panne, entetes)
+            return
         if refuse:
             if actuel is not None:
                 entetes['ETag'] = actuel
             self.erreur(412, 'La base a été modifiée entre-temps', entetes)
-            return
-        if erreur_disque is not None:
-            journal('Écriture de {} impossible : {}'.format(self.coffre.chemin, erreur_disque))
-            self.erreur(503, "Écriture du fichier impossible : {}".format(erreur_disque.strerror or erreur_disque), entetes)
             return
         entetes['ETag'] = etag
         self.repondre_json(201 if actuel is None else 200, {'etag': etag, 'taille': len(donnees)}, entetes)
@@ -524,6 +575,12 @@ class Serveur(ThreadingHTTPServer):
         self.hotes_autorises = None
         self.url = ''
         super().__init__(adresse, Gestionnaire)
+
+    def handle_error(self, request, client_address):
+        # Page fermée ou rechargée pendant un transfert : rien d'anormal, mais une
+        # longue trace d'erreur Python s'affichait dans la fenêtre du serveur.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
 
     def infos(self):
         c = self.coffre
@@ -597,13 +654,24 @@ def deja_lance(coffre, hote):
     return None
 
 
+def numero_de_port(texte):
+    """Valeur de --port : hors limites, le lancement s'arrêtait sur une trace d'erreur."""
+    try:
+        port = int(texte)
+    except ValueError:
+        port = -1
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError("« {} » n'est pas un numéro de port (de 0 à 65535)".format(texte))
+    return port
+
+
 def analyser_arguments(argv):
     parser = argparse.ArgumentParser(
         prog='serveur.py',
         description="Serveur local de Carnet : sert l'application et enregistre les notes dans un fichier SQLite.")
     parser.add_argument('--fichier', default=str(chemin_par_defaut()),
                         help='fichier de la base de notes, ou dossier où le créer (défaut : %(default)s)')
-    parser.add_argument('--port', type=int, default=8765,
+    parser.add_argument('--port', type=numero_de_port, default=8765,
                         help='port à utiliser (défaut : %(default)s ; le suivant libre s’il est occupé)')
     parser.add_argument('--hote', default='127.0.0.1',
                         help="adresse d'écoute (défaut : %(default)s, cet ordinateur seulement ; "
@@ -632,7 +700,8 @@ def main(argv=None):
         return 2
 
     chemin = Path(os.path.expanduser(args.fichier))
-    if chemin.is_dir():
+    # « Notes/ » désigne un dossier, même à créer : la base devenait un fichier « Notes ».
+    if chemin.is_dir() or (args.fichier.endswith(('/', os.sep)) and not chemin.exists()):
         chemin = chemin / 'carnet.sqlite'
     chemin = chemin.resolve()
     try:
@@ -653,25 +722,29 @@ def main(argv=None):
             webbrowser.open(existant)
         return 0
 
-    if chemin.is_file() and chemin.stat().st_size > 0:
-        with open(str(chemin), 'rb') as f:
-            entete = f.read(100)
-        probleme = probleme_sqlite(entete, chemin.stat().st_size)
-        if probleme:
-            print("Attention : {} n'est pas lisible par Carnet ({}). Il ne sera pas remplacé "
-                  "sans votre accord.".format(chemin, probleme))
+    probleme = None
+    try:
+        if chemin.is_file() and chemin.stat().st_size > 0:
+            with open(str(chemin), 'rb') as f:
+                probleme = probleme_sqlite(f.read(100), chemin.stat().st_size)
+    except OSError as err:
+        probleme = err.strerror or err
+    if probleme:
+        print("Attention : {} n'est pas lisible par Carnet ({}). Il ne sera pas remplacé "
+              "sans votre accord.".format(chemin, probleme))
 
     classe = Serveur6 if ':' in args.hote else Serveur
     serveur = None
     derniere_erreur = None
-    for port in range(args.port, args.port + 11):
+    ports = range(args.port, min(args.port + 11, 65536))
+    for port in ports:
         try:
             serveur = classe((args.hote, port), coffre)
             break
         except OSError as err:
             derniere_erreur = err
     if serveur is None:
-        print('Impossible d’ouvrir un port entre {} et {} : {}'.format(args.port, args.port + 10, derniere_erreur),
+        print('Impossible d’ouvrir un port entre {} et {} : {}'.format(ports[0], ports[-1], derniere_erreur),
               file=sys.stderr)
         return 1
 
@@ -691,7 +764,7 @@ def main(argv=None):
         pass
 
     print('Carnet est prêt : {}'.format(serveur.url))
-    if port != args.port:
+    if args.port and port != args.port:
         print('  (port {} occupé : port {} utilisé à la place)'.format(args.port, port))
     print('  Base de notes      : {}'.format(chemin))
     if coffre.sauvegardes:
@@ -721,6 +794,12 @@ def main(argv=None):
         pass
     finally:
         serveur.server_close()
+        try:
+            # Laisse finir l'enregistrement en cours : coupé net, il laissait un fichier
+            # temporaire à côté de la base (un second Ctrl+C l'interrompt).
+            coffre.verrou.acquire(timeout=30)
+        except KeyboardInterrupt:
+            pass
         try:
             if json.loads(verrou.read_text(encoding='utf-8')).get('pid') == os.getpid():
                 verrou.unlink()

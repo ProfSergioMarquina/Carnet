@@ -1784,7 +1784,7 @@
         if (this.kind === 'server') {
           const res = await this.serverFetch('HEAD');
           if (res.status === 404) return { exists: false, tag: null };
-          if (!res.ok) throw await this.serverError(res);
+          if (!res.ok) return this.readRemote(); // HEAD n'a pas de contenu : GET donne le motif (« HTTP 503 » n'expliquait rien)
           return { exists: true, tag: res.headers.get('ETag') };
         }
         const st = await this.fileStat();
