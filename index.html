@@ -621,7 +621,11 @@
       },
       formatDateShort(iso) {
         if (!iso) return '';
-        const d = iso.slice(0, 10);
+        // Un horodatage (updated_at…) est en heure universelle : ses dix premiers
+        // caractères donnaient la veille pour une note modifiée à 0 h 30 à Paris.
+        // Les dates de tâches (« 2026-12-24 ») sont déjà celles du calendrier local.
+        const stamp = /^\d{4}-\d{2}-\d{2}T.*Z$/.test(iso) ? new Date(iso) : null;
+        const d = stamp && !Number.isNaN(stamp.getTime()) ? this.fmtDay(stamp) : iso.slice(0, 10);
         const today = this.todayStr(0);
         if (d === today) return "Aujourd'hui";
         if (d === this.todayStr(1)) return 'Demain';
@@ -666,10 +670,13 @@
        * « ] » et « | » ne peuvent pas figurer dans la cible d'un lien :
        * « [[Budget | 2027]] » visait « Budget » et « [[[Brouillon] Plan]] »
        * n'était pas un lien. Le lien vise alors le slug et affiche le titre.
+       * De même pour la deuxième note d'un même titre (slug « reunion-2 ») :
+       * « [[Réunion]] » menait toujours à la première.
        */
       wikiLinkText(title, slug) {
         const t = String(title || '').trim();
-        return /[[\]|]/.test(t) ? `${slug || this.slugify(t)}|${t.replace(/[[\]]/g, '').trim() || t}` : t;
+        if (!/[[\]|]/.test(t) && (!slug || slug === this.slugify(t))) return t;
+        return `${slug || this.slugify(t)}|${t.replace(/[[\]]/g, '').trim() || t}`;
       },
       priorityBadge(p) {
         if (p === 1) return '<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-rose-50 text-rose-700 border border-rose-200/80 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/60 tabular-nums">P1</span>';
@@ -1880,20 +1887,113 @@
     /* =========================================================================
        3. PARSEUR MARKDOWN ASSAINI XSS & EXTRACTION PKM
        ========================================================================= */
+    // Motifs communs à l'affichage, à l'extraction (liens, étiquettes, tâches) et à la
+    // réécriture des notes. Chaque fonction avait les siens, et ils se contredisaient :
+    // étiquette affichée mais absente de la barre latérale, adresse coupée…
+    // - étiquette : lettres de tous les alphabets (« #cœur » donnait « #c »), chiffres,
+    //   _ et -, sous-étiquettes après « / » ;
+    // - (adresse "titre") d'un lien ou d'une image : l'adresse peut contenir des
+    //   parenthèses (« …/wiki/Java_(langage) » perdait la dernière).
+    const MD_TAG = '[\\p{L}\\p{M}\\p{N}_-]+(?:\\/[\\p{L}\\p{M}\\p{N}_-]+)*';
+    // Destination d'un lien ou d'une image, parenthèses équilibrées comprises
+    // (« …/Java_(langage) »). Les suites sans parenthèse sont prises d'un bloc
+    // (groupe 3) : une image collée en base64 en compte des millions de caractères.
+    const MD_DEST = '\\(((?:(?=([^()\\s]+))\\3|\\([^()\\s]*\\)|\\()+)(?:\\s+"([^"\\n]*)")?\\)';
+
     const Markdown = {
+      TAG_RE: new RegExp(`(^|\\s)#(${MD_TAG})`, 'gu'),
+      TAG_ONLY_RE: new RegExp(`^${MD_TAG}$`, 'u'),
+      IMAGE_RE: new RegExp(`!\\[([^\\]\\n]*)\\]${MD_DEST}`, 'g'),
+      LINK_RE: new RegExp(`\\[([^\\]\\n]+)\\]${MD_DEST}`, 'g'),
+      WIKILINK_RE: /!?\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g,
+      // Code en ligne : autant d'accents graves à la fin qu'au début. Groupes : accents,
+      // code ; une suite d'accents sans fermeture est reconnue sans groupe, et sautée.
+      INLINE_CODE_RE: /(`+)([^`\n](?:[^\n]*?[^`\n])?)\1(?!`)|`+/g,
+
+      /** Forme enregistrée d'une étiquette (minuscules ; « é » en un ou deux caractères se confondent). */
+      tagKey(tag) {
+        return String(tag).normalize('NFC').toLowerCase();
+      },
+
+      /**
+       * Met de côté des morceaux d'un texte, remplacés par des jetons \u0000N\u0000, puis
+       * les y remet. Un morceau peut en contenir un autre (« [`code`](url) »).
+       */
+      stash() {
+        const kept = [];
+        return {
+          keep: (s) => `\u0000${kept.push(s) - 1}\u0000`,
+          restore(text) {
+            let out = text;
+            while (/\u0000\d+\u0000/.test(out)) out = out.replace(/\u0000(\d+)\u0000/g, (_, n) => kept[Number(n)]);
+            return out;
+          }
+        };
+      },
+
+      /** Remplace chaque `code` en ligne par fn(source). */
+      replaceInlineCode(text, fn) {
+        return text.replace(this.INLINE_CODE_RE, (whole, ticks) => (ticks ? fn(whole) : whole));
+      },
+
+      /**
+       * Longueur de la clôture ``` ouverte après cette ligne (0 : hors d'un bloc de
+       * code) ; open est celle d'avant la ligne. Une ligne ouvre un bloc si elle n'a
+       * pas d'autre accent grave (« ```x``` » est du code en ligne, qui transformait
+       * tout le reste de la note en code) ; seule une clôture nue et au moins aussi
+       * longue le referme. Même règle partout : affichage, liens, étiquettes, tâches.
+       */
+      nextFence(line, open) {
+        const m = line.match(/^\s*(`{3,})([^`]*)$/);
+        if (!m) return open;
+        if (!open) return m[1].length;
+        return m[1].length >= open && !m[2].trim() ? 0 : open;
+      },
+
+      /**
+       * Pour chaque ligne, true si elle appartient à un bloc de code (clôtures
+       * comprises), même dans une citation. Les from premières lignes (bloc de
+       * propriétés) n'en font jamais partie.
+       */
+      codeLines(lines, from = 0) {
+        const quote = /^\s{0,3}>\s?/;
+        const code = new Array(from).fill(false);
+        let fence = 0;
+        for (let i = from; i < lines.length; i++) {
+          const next = this.nextFence(lines[i], fence);
+          if (fence || next) {
+            fence = next;
+            code.push(true);
+          } else if (quote.test(lines[i])) {
+            const inner = [];
+            while (i < lines.length && quote.test(lines[i])) inner.push(lines[i++].replace(quote, ''));
+            i--;
+            this.codeLines(inner).forEach(c => code.push(c));
+          } else {
+            code.push(false);
+          }
+        }
+        return code;
+      },
+
       extractMetadata(content) {
         const links = new Set();
         const tags = new Set();
         const tasks = [];
+        const lines = String(content || '').replace(/\u0000/g, '').split('\n');
+        const fmLines = this.parseFrontmatter(content).lines;
+        const isCode = this.codeLines(lines, fmLines);
 
         // Le code (blocs ``` et `code` en ligne) n'est ni lié ni étiqueté,
-        // exactement comme dans le rendu.
-        const withoutCode = content.replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]+`/g, '');
+        // exactement comme dans le rendu. Le code en ligne est mis de côté : il peut
+        // faire partie du titre visé (« [[Le `code` propre]] »).
+        const { keep, restore } = this.stash();
+        const hideCode = (rows) => this.replaceInlineCode(rows.join('\n'), keep);
+        const head = hideCode(lines.slice(0, fmLines));
+        const body = hideCode(lines.slice(fmLines).map((line, i) => (isCode[fmLines + i] ? '' : line.replace(/^(?:\s{0,3}>\s?)+/, ''))));
 
-        const linkRe = /\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/g;
-        let m;
-        while ((m = linkRe.exec(withoutCode)) !== null) {
-          const slug = Utils.slugify(m[1].trim());
+        for (const m of `${head}\n${body}`.matchAll(this.WIKILINK_RE)) {
+          const slug = Utils.slugify(restore(m[1]).trim());
           if (slug) links.add(slug);
         }
 
@@ -1902,26 +2002,18 @@
         // [[lien]], d'un [lien](url) ou d'une image. Auparavant « [[Réunion #3]] »
         // ou « couleur: #f00 » créaient une étiquette introuvable dans la note.
         // Le jeton \u0000 (non blanc) reproduit le rendu : « [[A]]#b » n'étiquette pas.
-        const fmLines = this.parseFrontmatter(content).lines;
-        const tagSource = (fmLines ? content.split('\n').slice(fmLines).join('\n') : content)
-          .replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]+`/g, '')
-          .replace(/!\[[^\]]*\]\([^)\s]+(?:\s+"[^"]*")?\)/g, '\u0000')
-          .replace(/!?\[\[[^\]|]+(?:\|[^\]]+)?\]\]/g, '\u0000')
-          .replace(/\[[^\]]+\]\([^)\s]+(?:\s+"[^"]*")?\)/g, '\u0000');
-        const tagRe = /(?:^|\s)#([a-zA-ZÀ-ÿ0-9_-]+(?:\/[a-zA-ZÀ-ÿ0-9_-]+)*)/g;
-        while ((m = tagRe.exec(tagSource)) !== null) {
-          tags.add(m[1].toLowerCase());
-        }
+        const tagSource = body
+          .replace(this.IMAGE_RE, '\u0000')
+          .replace(this.WIKILINK_RE, '\u0000')
+          .replace(this.LINK_RE, '\u0000');
+        for (const m of tagSource.matchAll(this.TAG_RE)) tags.add(this.tagKey(m[2]));
 
-        const lines = content.split('\n');
-        let inCode = false;
         lines.forEach((line, idx) => {
-          if (line.trim().startsWith('```')) { inCode = !inCode; return; }
-          if (inCode) return;
-          const tm = line.match(/^\s*[-*]\s+\[([ xX])\]\s+(.+)$/);
+          if (idx < fmLines || isCode[idx]) return;
+          const tm = line.match(this.TASK_LINE_RE);
           if (tm) {
-            const done = tm[1].toLowerCase() === 'x';
-            const parsed = this.parseTaskText(tm[2]);
+            const done = tm[2].toLowerCase() === 'x';
+            const parsed = this.parseTaskText(tm[4]);
             tasks.push({
               lineIndex: idx,
               title: parsed.title,
@@ -1987,12 +2079,11 @@
         // prise pour une étiquette, et la ligne réécrite quand la tâche était
         // cochée depuis la liste cassait le lien. Comme dans le texte de la note,
         // une étiquette suit aussi un espace (« C#7 » n'en contient pas).
-        const kept = [];
-        const keep = (s) => `\u0000${kept.push(s) - 1}\u0000`;
-        let text = String(raw).replace(/\u0000/g, '').trim()
-          .replace(/`[^`\n]+`/g, keep)
-          .replace(/!?\[\[[^\]]+\]\]/g, keep)
-          .replace(/!?\[[^\]]*\]\([^)\s]+(?:\s+"[^"]*")?\)/g, keep)
+        const { keep, restore } = this.stash();
+        let text = this.replaceInlineCode(String(raw).replace(/\u0000/g, '').trim(), keep)
+          .replace(this.IMAGE_RE, keep)
+          .replace(this.WIKILINK_RE, keep)
+          .replace(this.LINK_RE, keep)
           .replace(/https?:\/\/[^\s\u0000]+/gi, keep);
         let due_date = null;
         let scheduled_date = null;
@@ -2014,12 +2105,33 @@
           priority = parseInt(prioMatch[1], 10);
           text = text.replace(prioMatch[0], '');
         }
-        text = text.replace(/(^|\s)#([a-zA-ZÀ-ÿ0-9_-]+(?:\/[a-zA-ZÀ-ÿ0-9_-]+)*)/g, (m, space, tag) => {
-          tags.push(tag.toLowerCase());
+        text = text.replace(this.TAG_RE, (m, space, tag) => {
+          const key = this.tagKey(tag);
+          if (!tags.includes(key)) tags.push(key);
           return space;
         });
-        const title = text.replace(/\s+/g, ' ').trim().replace(/\u0000(\d+)\u0000/g, (m, i) => kept[Number(i)]);
-        return { title: title || String(raw).trim(), due_date, scheduled_date, priority, tags };
+        const title = restore(text.replace(/\s+/g, ' ').trim());
+        // bare : rien d'autre que des marqueurs (« #courses »), qui servent de titre.
+        return { title: title || String(raw).trim(), bare: !title, due_date, scheduled_date, priority, tags };
+      },
+
+      /**
+       * Réécrit les [[liens]] d'une note : fn(cible, alias) retourne le nouveau
+       * contenu entre crochets, ou null pour ne pas toucher au lien. Ceux que cite le
+       * code (blocs et `code` en ligne) sont du texte littéral, ignoré aussi à
+       * l'extraction des liens : ils restent intacts.
+       */
+      replaceWikiLinks(content, fn) {
+        const lines = String(content || '').split('\n');
+        const isCode = this.codeLines(lines, this.parseFrontmatter(content).lines);
+        return lines.map((line, i) => {
+          if (isCode[i] || !line.includes('[[') || line.includes('\u0000')) return line;
+          const { keep, restore } = this.stash();
+          return restore(this.replaceInlineCode(line, keep).replace(this.WIKILINK_RE, (whole, target, alias) => {
+            const next = fn(restore(target).trim(), alias);
+            return next === null ? whole : `${whole.startsWith('!') ? '!' : ''}[[${next}]]`;
+          }));
+        }).join('\n');
       },
 
       TASK_LINE_RE: /^(\s*[-*]\s+\[)([ xX])(\]\s+)(.+)$/,
@@ -2030,12 +2142,11 @@
        */
       findTaskLineIndex(content, ordinal) {
         const lines = String(content || '').split('\n');
-        let inCode = false;
+        const fmLines = this.parseFrontmatter(content).lines;
+        const isCode = this.codeLines(lines, fmLines);
         let count = 0;
-        for (let i = 0; i < lines.length; i++) {
-          if (lines[i].trim().startsWith('```')) { inCode = !inCode; continue; }
-          if (inCode) continue;
-          if (this.TASK_LINE_RE.test(lines[i])) {
+        for (let i = fmLines; i < lines.length; i++) {
+          if (!isCode[i] && this.TASK_LINE_RE.test(lines[i])) {
             if (count === ordinal) return i;
             count++;
           }
@@ -2045,33 +2156,62 @@
 
       /** Reconstruit le texte d'une tâche Markdown à partir de ses champs. */
       buildTaskText({ title, due_date, scheduled_date, priority, tags }) {
-        const parts = [String(title || '').replace(/\s+/g, ' ').trim()];
-        if (due_date) parts.push('@' + due_date.slice(0, 10));
-        if (scheduled_date) parts.push('>' + scheduled_date.slice(0, 10));
-        if (priority && priority !== 2) parts.push('!' + priority);
-        (tags || []).forEach(tg => parts.push('#' + tg));
-        return parts.filter(Boolean).join(' ');
+        const text = String(title || '').replace(/\s+/g, ' ').trim();
+        // Une tâche sans autre texte que ses marqueurs a pour titre ces marqueurs, que
+        // les champs redonnent déjà : cocher « #courses » écrivait « #courses #courses ».
+        const bare = this.parseTaskText(text).bare;
+        const lead = [];
+        const tail = [];
+        // Seul le premier marqueur de chaque sorte est lu : si le texte en contient un
+        // autre (« voir @2026-01-10 »), le nôtre passe devant. Écrit après, il
+        // échangeait les deux dates chaque fois que la tâche était cochée.
+        const add = (re, mark) => (re.test(text) && !bare ? lead : tail).push(mark);
+        if (due_date) add(/@\d{4}-\d{2}-\d{2}/, '@' + due_date.slice(0, 10));
+        if (scheduled_date) add(/>\d{4}-\d{2}-\d{2}/, '>' + scheduled_date.slice(0, 10));
+        if (priority && priority !== 2) add(/![123]\b/, '!' + priority);
+        (tags || []).forEach(tg => tail.push('#' + tg));
+        return [...lead, bare ? '' : text, ...tail].filter(Boolean).join(' ') || text;
       },
 
       extractTOC(content) {
         const toc = [];
-        let inCode = false;
-        const skip = this.parseFrontmatter(content).lines;
-        content.split('\n').forEach((line, idx) => {
-          if (idx < skip) return;
-          if (line.trim().startsWith('```')) { inCode = !inCode; return; }
-          if (inCode) return;
+        const lines = String(content || '').split('\n');
+        const fmLines = this.parseFrontmatter(content).lines;
+        const isCode = this.codeLines(lines, fmLines);
+        lines.forEach((line, idx) => {
+          if (idx < fmLines || isCode[idx]) return;
           const m = line.match(/^(#{1,6})\s+(.+)$/);
           if (m) {
-            toc.push({ level: m[1].length, text: m[2].trim(), id: 'h-' + idx });
+            toc.push({ level: m[1].length, text: m[2].trim(), id: 'h-' + idx, line: idx });
           }
         });
         return toc;
       },
 
+      /**
+       * Cellules d'une ligne de tableau. Un « | » dans du `code`, dans un
+       * [[lien|alias]] ou précédé de « \ » ne sépare pas deux cellules.
+       */
+      tableCells(line) {
+        const { keep, restore } = this.stash();
+        const row = line.replace(/\u0000/g, '').trim().replace(/\\\|/g, () => keep('|'));
+        return this.replaceInlineCode(row, keep)
+          .replace(this.WIKILINK_RE, keep)
+          .replace(/^\||\|$/g, '')
+          .split('|')
+          .map(c => restore(c).trim());
+      },
+
+      /** Ligne qui suit l'en-tête d'un tableau : « | --- | :-: | », au moins un tiret par colonne. */
+      isTableSeparator(line) {
+        return line.includes('|') && /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/.test(line);
+      },
+
       /** URL autorisée dans un lien ou une image (pas de javascript:, vbscript:…). */
       safeUrl(url, { image = false } = {}) {
-        const u = String(url || '').trim();
+        // Le navigateur ignore les caractères de contrôle placés devant une adresse :
+        // « \u0001javascript:… » passait pour un chemin relatif, et restait cliquable.
+        const u = String(url || '').replace(/^[\u0000-\u0020\u007f]+/, '').trim();
         if (/^att:[0-9a-f-]{8,}$/i.test(u)) return image ? (Attachments.url(u.slice(4)) || '') : '';
         if (/^(https?:|mailto:)/i.test(u)) return u;
         if (image && /^data:image\/(png|jpe?g|gif|webp|avif);base64,/i.test(u)) return u;
@@ -2110,7 +2250,7 @@
         const idPrefix = embedded ? `e${depth}-` : '';
         const lines = String(content || '').split('\n');
         let html = '';
-        let inCode = false;
+        let fence = 0; // longueur de la clôture du bloc de code ouvert, 0 sinon
         let codeBuf = [];
         let inTable = false;
         const listStack = []; // { type: 'ul' | 'ol', indent }
@@ -2159,11 +2299,14 @@
           html += `<li${liAttrs}>`;
         };
 
+        // Le texte mis en forme ne commence ni ne finit par une espace (« 2 * 3 * 4 »
+        // passait en italique), et le gras peut contenir de l'italique (« **a *b*** »
+        // laissait voir ses astérisques).
         const emphasis = (s) => s
-          .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-          .replace(/\*([^*]+)\*/g, '<em>$1</em>')
-          .replace(/~~([^~]+)~~/g, '<del>$1</del>')
-          .replace(/==([^=]+)==/g, '<mark class="md-mark">$1</mark>');
+          .replace(/\*\*((?:[^*\s]|\*[^*\s](?:[^*]*[^*\s])?\*)(?:(?:[^*]|\*[^*\s](?:[^*]*[^*\s])?\*)*(?:[^*\s]|\*[^*\s](?:[^*]*[^*\s])?\*))?)\*\*/g, '<strong>$1</strong>')
+          .replace(/\*([^*\s](?:[^*]*[^*\s])?)\*/g, '<em>$1</em>')
+          .replace(/~~([^~\s](?:[^~]*[^~\s])?)~~/g, '<del>$1</del>')
+          .replace(/==([^=\s](?:[^=]*[^=\s])?)==/g, '<mark class="md-mark">$1</mark>');
 
         const formatInline = (raw) => {
           // Code, images, liens et WikiLinks sont mis de côté (jetons) AVANT
@@ -2171,36 +2314,52 @@
           // (« R&D » ouvrait/créait « R&amp;D »), une étiquette #x dans un lien
           // ou du code était injectée au milieu d'un attribut HTML, et le
           // gras/italique s'appliquait à l'intérieur du code.
-          const tokens = [];
-          const stash = (h) => `\u0000${tokens.push(h) - 1}\u0000`;
-          let s = String(raw).replace(/\u0000/g, '');
-          s = s.replace(/`([^`]+)`/g, (_, code) => stash(`<code>${Utils.esc(code)}</code>`));
-          s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/g, (whole, alt, url, title) => {
-            const src = this.safeUrl(url, { image: true });
-            if (!src) return stash(`<span class="md-missing" title="Image introuvable ou adresse refusée">${Utils.esc(alt || url)}</span>`);
-            return stash(`<img src="${Utils.esc(src)}" alt="${Utils.esc(alt)}"${title ? ` title="${Utils.esc(title)}"` : ''} loading="lazy" class="md-img">`);
+          // Un élément peut en contenir un autre (« [`code`](url) », image cliquable,
+          // « [[Note|`x`]] ») : son HTML sert de libellé, son texte d'origine aux
+          // attributs et aux adresses. Il s'affichait sinon « 0 », son numéro de jeton.
+          const tokens = []; // { source, html, label } ; label : html sans lien imbriqué
+          const swap = (t, key) => t.replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[Number(n)][key]);
+          const source = (t) => swap(t, 'source');
+          const stash = (whole, h, label = h) => `\u0000${tokens.push({ source: source(whole), html: h, label }) - 1}\u0000`;
+          let s = this.replaceInlineCode(String(raw).replace(/\u0000/g, ''), (whole) => {
+            const ticks = whole.match(/^`+/)[0].length;
+            const code = whole.slice(ticks, -ticks);
+            // « `` `x` `` » : les espaces qui écartent les accents graves ne comptent pas.
+            const padded = code.startsWith(' ') && code.endsWith(' ') && code.trim();
+            return stash(whole, `<code>${Utils.esc(padded ? code.slice(1, -1) : code)}</code>`);
           });
-          s = s.replace(/!?\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, target, alias) => {
-            const cleanTarget = target.trim();
+          s = s.replace(this.IMAGE_RE, (whole, alt, dest, _, title) => {
+            const src = this.safeUrl(source(dest), { image: true });
+            const altText = source(alt);
+            if (!src) return stash(whole, `<span class="md-missing" title="Image introuvable ou adresse refusée">${Utils.esc(altText || source(dest))}</span>`);
+            return stash(whole, `<img src="${Utils.esc(src)}" alt="${Utils.esc(altText)}"${title ? ` title="${Utils.esc(source(title))}"` : ''} loading="lazy" class="md-img">`);
+          });
+          s = s.replace(this.WIKILINK_RE, (whole, target, alias) => {
+            const cleanTarget = source(target).trim();
             const slug = Utils.slugify(cleanTarget);
-            const label = alias ? alias.trim() : cleanTarget;
+            const label = swap(Utils.esc((alias || target).trim()), 'label');
             const broken = !existingSlugsSet.has(slug);
-            return stash(`<span class="wikilink ${broken ? 'wikilink-broken' : ''}" data-wikilink="${Utils.esc(cleanTarget)}" title="${broken ? 'Note inexistante (cliquer pour créer)' : 'Ouvrir la note'}">${Utils.esc(label)}</span>`);
+            return stash(whole, `<span class="wikilink ${broken ? 'wikilink-broken' : ''}" data-wikilink="${Utils.esc(cleanTarget)}" title="${broken ? 'Note inexistante (cliquer pour créer)' : 'Ouvrir la note'}">${label}</span>`, label);
           });
-          s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/g, (whole, label, url, title) => {
-            const href = this.safeUrl(url);
-            if (!href) return stash(Utils.esc(label));
+          s = s.replace(this.LINK_RE, (whole, text, dest, _, title) => {
+            const label = swap(emphasis(Utils.esc(text)), 'label');
+            const href = this.safeUrl(source(dest));
+            if (!href) return stash(whole, label);
             const external = /^(https?:|mailto:)/i.test(href);
-            return stash(`<a href="${Utils.esc(href)}" class="md-link"${external ? ' target="_blank" rel="noopener noreferrer"' : ''}${title ? ` title="${Utils.esc(title)}"` : ''}>${emphasis(Utils.esc(label))}</a>`);
+            return stash(whole, `<a href="${Utils.esc(href)}" class="md-link"${external ? ' target="_blank" rel="noopener noreferrer"' : ''}${title ? ` title="${Utils.esc(source(title))}"` : ''}>${label}</a>`, label);
           });
           // Le jeton \u0000N\u0000 d'un code ou d'un lien accolé n'appartient pas à
           // l'adresse : avalé, il ressortait en caractères nuls dans le lien.
-          s = s.replace(/(^|[\s(])(https?:\/\/[^\s<>()\u0000]+[^\s<>().,;:!?'"\u0000])/g, (_, pre, url) =>
-            pre + stash(`<a href="${Utils.esc(url)}" class="md-link" target="_blank" rel="noopener noreferrer">${Utils.esc(url)}</a>`));
+          // La ponctuation finale non plus, mais une parenthèse ouverte dans
+          // l'adresse s'y referme (« https://fr.wikipedia.org/wiki/Java_(langage) »).
+          s = s.replace(/(^|[\s(])(https?:\/\/(?:[^\s<>()\u0000]|\([^\s<>()\u0000]*\))+)/g, (whole, pre, address) => {
+            const url = address.replace(/[.,;:!?'"*~]+$/, '');
+            if (/:\/*$/.test(url)) return whole;
+            return pre + stash(url, `<a href="${Utils.esc(url)}" class="md-link" target="_blank" rel="noopener noreferrer">${Utils.esc(url)}</a>`) + address.slice(url.length);
+          });
           s = emphasis(Utils.esc(s));
-          s = s.replace(/(^|\s)#([a-zA-ZÀ-ÿ0-9_-]+(?:\/[a-zA-ZÀ-ÿ0-9_-]+)*)/g,
-            (_, pre, tag) => `${pre}<span class="md-tag" data-tag="${tag.toLowerCase()}">#${tag}</span>`);
-          return s.replace(/\u0000(\d+)\u0000/g, (_, idx) => tokens[Number(idx)]);
+          s = s.replace(this.TAG_RE, (_, pre, tag) => `${pre}<span class="md-tag" data-tag="${this.tagKey(tag)}">#${tag}</span>`);
+          return swap(s, 'html');
         };
 
         const renderEmbed = (target) => {
@@ -2219,18 +2378,15 @@
           const line = lines[i];
           const lineNo = lineOffset + i;
 
-          if (line.trim().startsWith('```')) {
+          const next = this.nextFence(line, fence);
+          if (next !== fence) {
             closeAll();
-            if (!inCode) {
-              inCode = true;
-              codeBuf = [];
-            } else {
-              html += `<pre><code>${Utils.esc(codeBuf.join('\n'))}</code></pre>`;
-              inCode = false;
-            }
+            if (next) codeBuf = [];
+            else html += `<pre><code>${Utils.esc(codeBuf.join('\n'))}</code></pre>`;
+            fence = next;
             continue;
           }
-          if (inCode) {
+          if (fence) {
             codeBuf.push(line);
             continue;
           }
@@ -2240,7 +2396,7 @@
             // Une ligne vide entre deux éléments de liste ne coupe pas la liste.
             let j = i + 1;
             while (j < lines.length && !lines[j].trim()) j++;
-            if (!listStack.length || j >= lines.length || !/^\s*([-*+]|\d+\.)\s+/.test(lines[j])) closeLists();
+            if (!listStack.length || j >= lines.length || !/^\s*([-*+]|\d+[.)])\s+/.test(lines[j])) closeLists();
             continue;
           }
 
@@ -2292,9 +2448,9 @@
           }
 
           if (line.trim().startsWith('|') && line.trim().endsWith('|')) {
-            const cells = line.trim().slice(1, -1).split('|').map(c => c.trim());
-            const nextLine = lines[i + 1] || '';
-            if (!inTable && /^\s*\|?[\s:-]+\|/.test(nextLine)) {
+            const cells = this.tableCells(line);
+            // Séparateur exigé en entier : une ligne « - | … » suffisait, et disparaissait.
+            if (!inTable && this.isTableSeparator(lines[i + 1] || '')) {
               closeLists();
               inTable = true;
               html += '<table><thead><tr>' + cells.map(c => `<th>${formatInline(c)}</th>`).join('') + '</tr></thead><tbody>';
@@ -2328,7 +2484,8 @@
             continue;
           }
 
-          const olM = line.match(/^(\s*)(\d+)\.\s+(.+)$/);
+          // « 1) » comme « 1. » : l'éditeur continuait ces listes, jamais affichées.
+          const olM = line.match(/^(\s*)(\d+)[.)]\s+(.+)$/);
           if (olM) {
             openListItem('ol', indentOf(olM[1]), '', parseInt(olM[2], 10));
             html += formatInline(olM[3]);
@@ -2339,7 +2496,7 @@
           html += `<p>${formatInline(line)}</p>`;
         }
 
-        if (inCode) html += `<pre><code>${Utils.esc(codeBuf.join('\n'))}</code></pre>`;
+        if (fence) html += `<pre><code>${Utils.esc(codeBuf.join('\n'))}</code></pre>`;
         closeAll();
         return html;
       }
@@ -2376,17 +2533,40 @@
           db = new this.SQL.Database(bytes);
           this.assertCarnetSchema(db);
           const one = (sql) => this.allOn(db, sql)[0] || {};
+          let stamps = null;
+          try { stamps = this.stamps(db); } catch (err) { console.warn('Dates de la base illisibles :', err); }
           return {
             ok: true,
             notes: one('SELECT COUNT(*) AS n FROM notes').n || 0,
             tasks: one('SELECT COUNT(*) AS n FROM tasks').n || 0,
-            updatedAt: one('SELECT MAX(updated_at) AS m FROM notes').m || null
+            updatedAt: one('SELECT MAX(updated_at) AS m FROM notes').m || null,
+            stamps
           };
         } catch (err) {
           return { ok: false, error: String(err.message || err).replace(/^ce n'est pas une base Carnet \((.*)\)\.$/, '$1') };
         } finally {
           try { db?.close(); } catch {}
         }
+      },
+
+      /**
+       * Date de modification de chaque note, tâche manuelle et dossier d'une base, et
+       * date des suppressions. Rangées à chaque échange réussi (fichier principal,
+       * WebDAV), elles disent à la fusion suivante ce que chaque côté a changé depuis
+       * (voir smartMergeBytes).
+       */
+      stamps(db = this.instance) {
+        const read = (sql) => Object.fromEntries(this.allOn(db, sql).map(r => [r.id, r.at || '']));
+        // Base ancienne, pas encore migrée : ni date des dossiers (ils recevront leur
+        // date de création), ni suppressions.
+        const dated = this.allOn(db, 'PRAGMA table_info(folders)').some(c => c.name === 'updated_at');
+        const tombs = this.allOn(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sync_tombstones'").length > 0;
+        return {
+          notes: read('SELECT id, updated_at AS at FROM notes'),
+          tasks: read("SELECT id, updated_at AS at FROM tasks WHERE source = 'manual'"),
+          folders: read(`SELECT id, ${dated ? 'COALESCE(updated_at, created_at)' : 'created_at'} AS at FROM folders`),
+          deleted: tombs ? read("SELECT entity_type || ':' || entity_id AS id, deleted_at AS at FROM sync_tombstones") : {}
+        };
       },
 
       async init(existingBuffer = null) {
@@ -2588,18 +2768,39 @@
           });
         }
 
-        // Titres de tâches Markdown lus par une version antérieure de l'analyse
-        // (un « # » dans un [[lien]], une adresse ou du code devenait une
-        // étiquette) : sans resynchronisation, cocher la tâche depuis la liste ne
-        // retrouvait plus sa ligne. Aucune écriture si tous les titres concordent.
+        // Tâches, étiquettes et liens lus par une version antérieure de l'analyse (un
+        // « # » dans un [[lien]], une adresse ou du code devenait une étiquette,
+        // « #cœur » était enregistré « c »…) : sans resynchronisation, cocher la tâche
+        // depuis la liste ne retrouvait plus sa ligne, et cliquer l'étiquette ne
+        // trouvait pas la note. Aucune écriture si tout concorde. Seules les notes que
+        // les règles d'analyse peuvent départager sont relues : celles qui ont des
+        // tâches, un bloc de code, des propriétés ou une étiquette hors de l'ASCII.
         if (this.allOn(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'tasks'").length) {
-          this.allOn(db, "SELECT id, content, folder_id FROM notes n WHERE EXISTS (SELECT 1 FROM tasks t WHERE t.note_id = n.id AND t.source = 'markdown')").forEach(n => {
-            const stored = this.allOn(db, "SELECT title FROM tasks WHERE note_id = ? AND source = 'markdown' ORDER BY position", [n.id]).map(r => r.title);
-            const parsed = Markdown.extractMetadata(String(n.content || '')).tasks.map(t => t.title);
-            if (stored.length !== parsed.length || stored.some((t, i) => t !== parsed[i])) {
-              this.syncNoteMetadataOn(db, n.id, String(n.content || ''), n.folder_id);
-            }
-          });
+          const byNote = (sql) => {
+            const map = new Map();
+            this.allOn(db, sql).forEach(r => {
+              if (!map.has(r.id)) map.set(r.id, []);
+              map.get(r.id).push(r.v);
+            });
+            return (id) => map.get(id) || [];
+          };
+          const titles = byNote("SELECT note_id AS id, title AS v FROM tasks WHERE source = 'markdown' ORDER BY position");
+          const tags = byNote('SELECT note_id AS id, tag AS v FROM note_tags');
+          const links = byNote('SELECT source_id AS id, target_slug AS v FROM links');
+          const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+          this.bulk(db, () => this.allOn(db, `
+            SELECT id, content, folder_id FROM notes
+            WHERE id IN (SELECT note_id FROM tasks WHERE source = 'markdown')
+               OR instr(content, '#') OR instr(content, '\`\`\`') OR content LIKE '---%'
+          `).forEach(n => {
+            const content = String(n.content || '');
+            if (!titles(n.id).length && !content.includes('```') && !content.startsWith('---') && !/#\S*[^\x00-\x7f]/.test(content)) return;
+            const meta = this.noteMetadataOn(db, content, n.folder_id);
+            if (same(titles(n.id), meta.tasks.map(t => t.title))
+              && same(tags(n.id).sort(), meta.tags.sort())
+              && same(links(n.id).sort(), meta.links.sort())) return;
+            this.syncNoteMetadataOn(db, n.id, content, n.folder_id);
+          }));
         }
 
         // Règle de récurrence avancée (« tous les 2 jours », « jours ouvrés »…).
@@ -2870,28 +3071,52 @@
         }
       },
 
-      runOn(db, sql, params = []) {
-        const stmt = db.prepare(sql);
+      // Requêtes gardées préparées pendant une opération de masse, par connexion.
+      prepared: new WeakMap(),
+
+      /**
+       * Exécute fn en gardant préparées les requêtes faites sur cette base : les
+       * recompiler à chaque appel prenait presque tout le temps d'une fusion
+       * (interface figée 8 s pour 1 500 notes).
+       */
+      bulk(db, fn) {
+        if (this.prepared.has(db)) return fn();
+        const cache = new Map();
+        this.prepared.set(db, cache);
         try {
-          stmt.bind(params);
-          stmt.step();
+          return fn();
         } finally {
-          stmt.free();
+          this.prepared.delete(db);
+          cache.forEach(stmt => stmt.free());
         }
       },
 
-      allOn(db, sql, params = []) {
-        const stmt = db.prepare(sql);
-        const rows = [];
+      withStatement(db, sql, fn) {
+        const cache = this.prepared.get(db);
+        const stmt = cache?.get(sql) || db.prepare(sql);
+        if (cache) cache.set(sql, stmt);
         try {
-          stmt.bind(params);
-          while (stmt.step()) {
-            rows.push(stmt.getAsObject());
-          }
+          return fn(stmt);
         } finally {
-          stmt.free();
+          if (cache) stmt.reset();
+          else stmt.free();
         }
-        return rows;
+      },
+
+      runOn(db, sql, params = []) {
+        this.withStatement(db, sql, (stmt) => {
+          stmt.bind(params);
+          stmt.step();
+        });
+      },
+
+      allOn(db, sql, params = []) {
+        return this.withStatement(db, sql, (stmt) => {
+          const rows = [];
+          stmt.bind(params);
+          while (stmt.step()) rows.push(stmt.getAsObject());
+          return rows;
+        });
       },
 
       run(sql, params = []) {
@@ -3081,19 +3306,20 @@
           return false; // Titre identique à une autre note : on garde le slug actuel.
         }
         const oldSlug = note.slug;
-        const sources = this.all('SELECT DISTINCT n.id, n.content, n.folder_id FROM links l JOIN notes n ON n.id = l.source_id WHERE l.target_slug = ? AND n.id != ?', [oldSlug, id]);
+        // La note elle-même peut contenir un lien vers son propre titre (sommaire,
+        // « retour en haut ») : oublié, il devenait un lien brisé.
+        const sources = this.all('SELECT DISTINCT n.id, n.content, n.folder_id FROM links l JOIN notes n ON n.id = l.source_id WHERE l.target_slug = ?', [oldSlug]);
         this.run('UPDATE notes SET slug = ? WHERE id = ?', [desired, id]);
         const now = Utils.nowIso();
         // Titre avec « [ », « ] » ou « | » : les liens réécrits visent le slug
         // (voir Utils.wikiLinkText) ; ils étaient sinon tous cassés par le renommage.
         const [newTarget, label] = Utils.wikiLinkText(note.title, desired).split(/\|(.*)/s);
         sources.forEach(src => {
-          // Le code (blocs ``` et `code` en ligne) n'est pas réécrit : un [[lien]]
-          // qui y est cité est du texte littéral, ignoré aussi à l'extraction des liens.
-          const rewritten = src.content.replace(/(```[\s\S]*?```|`[^`\n]+`)|\[\[([^\]|]+)(\|[^\]]+)?\]\]/g, (whole, code, target, alias) =>
-            !code && Utils.slugify(target.trim()) === oldSlug
-              ? `[[${newTarget}${alias || (label !== undefined ? `|${label}` : '')}]]`
-              : whole);
+          const rewritten = Markdown.replaceWikiLinks(src.content, (target, alias) => {
+            if (Utils.slugify(target) !== oldSlug) return null;
+            const shown = alias !== undefined ? alias : label;
+            return shown === undefined ? newTarget : `${newTarget}|${shown}`;
+          });
           if (rewritten !== src.content) {
             this.run('UPDATE notes SET content = ?, updated_at = ? WHERE id = ?', [rewritten, now, src.id]);
             this.syncNoteMetadataOn(this.instance, src.id, rewritten, src.folder_id);
@@ -3394,29 +3620,44 @@
 
       TEMPLATE_FOLDER_NAMES: ['modèles', 'modeles', 'templates'],
 
-      syncNoteMetadataOn(db, noteId, content, folderId) {
+      /** Valeurs d'une propriété : liste YAML, ou texte séparé par des virgules. */
+      propertyList(v) {
+        return (Array.isArray(v) ? v : (v === undefined || v === null || v === '' ? [] : String(v).split(/,\s*/)))
+          .map(x => String(x).trim()).filter(Boolean);
+      },
+
+      /** Alias déclarés dans les propriétés d'une note. */
+      aliasesOf(props) {
+        return this.propertyList(props?.aliases ?? props?.alias);
+      },
+
+      /** Liens, étiquettes, tâches et propriétés à enregistrer pour ce contenu, rangé dans ce dossier. */
+      noteMetadataOn(db, content, folderId) {
         const meta = Markdown.extractMetadata(content);
+        meta.props = Markdown.parseFrontmatter(content).data;
+        this.propertyList(meta.props.tags ?? meta.props.tag).forEach(tg => {
+          tg.split(/\s+/).forEach(one => {
+            const clean = Markdown.tagKey(one.replace(/^#+/, ''));
+            if (Markdown.TAG_ONLY_RE.test(clean) && !meta.tags.includes(clean)) meta.tags.push(clean);
+          });
+        });
+        // Les cases à cocher d'un modèle ne sont pas de vraies tâches.
+        if (meta.tasks.length && this.isTemplateFolderOn(db, folderId)) meta.tasks = [];
+        return meta;
+      },
+
+      syncNoteMetadataOn(db, noteId, content, folderId) {
+        const meta = this.noteMetadataOn(db, content, folderId);
         const now = Utils.nowIso();
 
         // Propriétés (frontmatter YAML) : mémorisées en JSON dans notes.frontmatter,
         // alias (cibles de [[liens]]) et étiquettes déclarées dans « tags: ».
-        const fm = Markdown.parseFrontmatter(content).data;
-        const fmJson = JSON.stringify(fm);
+        const fmJson = JSON.stringify(meta.props);
         this.runOn(db, "UPDATE notes SET frontmatter = ? WHERE id = ? AND COALESCE(frontmatter, '') != ?", [fmJson, noteId, fmJson]);
-        const asList = (v) => (Array.isArray(v) ? v : (v === undefined || v === null || v === '' ? [] : String(v).split(/,\s*/)))
-          .map(x => String(x).trim()).filter(Boolean);
         this.runOn(db, 'DELETE FROM note_aliases WHERE note_id = ?', [noteId]);
-        asList(fm.aliases ?? fm.alias).forEach(a => {
+        this.aliasesOf(meta.props).forEach(a => {
           this.runOn(db, 'INSERT OR IGNORE INTO note_aliases (note_id, alias_slug) VALUES (?, ?)', [noteId, Utils.slugify(a)]);
         });
-        asList(fm.tags ?? fm.tag).forEach(tg => {
-          String(tg).split(/\s+/).forEach(one => {
-            const clean = one.replace(/^#+/, '').toLowerCase();
-            if (/^[a-zA-ZÀ-ÿ0-9_-]+(?:\/[a-zA-ZÀ-ÿ0-9_-]+)*$/.test(clean) && !meta.tags.includes(clean)) meta.tags.push(clean);
-          });
-        });
-        // Les cases à cocher d'un modèle ne sont pas de vraies tâches.
-        if (this.isTemplateFolderOn(db, folderId)) meta.tasks = [];
 
         // Tâches Markdown existantes, pour conserver identifiant, date de création,
         // date d'achèvement et statut « riche » (en cours, en attente…) d'une
@@ -3491,15 +3732,25 @@
         Storage.scheduleSave();
       },
 
-      /** Tri manuel : renumérote les tâches manuelles dans l'ordre donné (les tâches Markdown gardent la position de leur ligne). */
+      /**
+       * Tri manuel : range les tâches manuelles données dans cet ordre (les tâches
+       * Markdown gardent la position de leur ligne). Elles se partagent les places
+       * qu'elles occupaient : la liste peut être filtrée (dossier, étiquette…), et la
+       * renuméroter à partir de 1 faisait passer ses tâches devant toutes les autres.
+       */
       reorderManualTasks(orderedIds) {
         const now = Utils.nowIso();
-        let pos = 1;
-        orderedIds.forEach(id => {
-          const t = this.get('SELECT source, position FROM tasks WHERE id = ?', [id]);
-          if (!t || t.source !== 'manual') return;
-          if (t.position !== pos) this.run('UPDATE tasks SET position = ?, updated_at = ? WHERE id = ?', [pos, now, id]);
-          pos++;
+        const all = this.all("SELECT id, position FROM tasks WHERE source = 'manual' AND parent_task_id IS NULL ORDER BY position, created_at");
+        const byId = new Map(all.map(t => [t.id, t]));
+        const moved = orderedIds.filter(id => byId.has(id));
+        const isMoved = new Set(moved);
+        const order = all.map(t => (isMoved.has(t.id) ? byId.get(moved.shift()) : t));
+        // Deux tâches peuvent avoir la même place (occurrence suivante d'une tâche
+        // récurrente) : décaler alors les suivantes, jusqu'au premier trou seulement.
+        let place = -Infinity;
+        order.forEach((t, i) => {
+          place = Math.max(all[i].position, place + 1);
+          if (t.position !== place) this.run('UPDATE tasks SET position = ?, updated_at = ? WHERE id = ?', [place, now, t.id]);
         });
         Storage.scheduleSave();
       },
@@ -3507,7 +3758,8 @@
       /**
        * Localise la ligne Markdown d'une tâche (par sa position, puis par son
        * titre en secours) et la remplace par transform(ligne, match) ; null la
-       * supprime. Retourne false si la ligne est introuvable.
+       * supprime. Retourne le rang de la tâche dans la note ({ position }), ou
+       * false si la ligne est introuvable.
        */
       rewriteMarkdownTask(task, transform, saveRevision = false) {
         const note = this.get('SELECT id, content FROM notes WHERE id = ?', [task.note_id]);
@@ -3517,11 +3769,12 @@
           const m = i >= 0 ? lines[i].match(Markdown.TASK_LINE_RE) : null;
           return m && Markdown.parseTaskText(m[4]).title === task.title ? m : null;
         };
-        let idx = Markdown.findTaskLineIndex(note.content, task.position);
+        let position = task.position;
+        let idx = Markdown.findTaskLineIndex(note.content, position);
         if (!matches(idx)) {
           idx = -1;
           for (let n = 0, i; (i = Markdown.findTaskLineIndex(note.content, n)) !== -1; n++) {
-            if (matches(i)) { idx = i; break; }
+            if (matches(i)) { idx = i; position = n; break; }
           }
         }
         if (idx < 0) return false;
@@ -3529,7 +3782,7 @@
         if (next === null) lines.splice(idx, 1);
         else lines[idx] = next;
         this.updateNote(note.id, { content: lines.join('\n') }, saveRevision);
-        return true;
+        return { position };
       },
 
       toggleTaskDone(taskId) {
@@ -3561,12 +3814,14 @@
         const willBeDone = next.status === 'done';
 
         if (task.source === 'markdown' && task.note_id) {
-          const ok = this.rewriteMarkdownTask(task, (line, m) =>
+          const line = this.rewriteMarkdownTask(task, (_, m) =>
             `${m[1]}${willBeDone ? 'x' : ' '}${m[3]}${Markdown.buildTaskText(next)}`);
-          if (ok) {
-            if (!['todo', 'done'].includes(next.status)) {
+          if (line) {
+            // « À faire » compris : la relecture de la note garde le statut « en cours »,
+            // « en attente »… d'une case non cochée, et y revenir restait sans effet.
+            if (!willBeDone) {
               this.run("UPDATE tasks SET status = ?, updated_at = ? WHERE note_id = ? AND source = 'markdown' AND position = ?",
-                [next.status, now, task.note_id, task.position]);
+                [next.status, now, task.note_id, line.position]);
               Storage.scheduleSave();
             }
             return;
@@ -3609,6 +3864,11 @@
           nextDue = task.due_date ? Utils.nextOccurrence(task.due_date, task.recurrence, rule) : null;
           nextSched = task.scheduled_date ? Utils.nextOccurrence(task.scheduled_date, task.recurrence, rule) : null;
           if (!nextDue && !nextSched) nextDue = Utils.nextOccurrence(null, task.recurrence, rule);
+          // « Le 2e lundi du mois » fixe l'échéance ; la date planifiée garde son avance
+          // sur elle. Calculée à part, elle tombait sur l'échéance qu'on vient d'achever.
+          else if (nextDue && nextSched && rule && rule.startsWith('nth:')) {
+            nextSched = Utils.shiftDay(task.scheduled_date, Utils.daysBetween(task.due_date, nextDue));
+          }
         }
         // Décocher puis recocher ne doit pas empiler des occurrences identiques.
         const dup = this.get(`
@@ -3825,11 +4085,25 @@
        * - Crée une copie de conflit si une même note a été modifiée sur les deux machines
        *   depuis la dernière synchro afin de ne jamais perdre une ligne de texte
        * - Reconstruit proprement FTS5, links, note_tags et tâches Markdown.
+       *
+       * base : dates (DB.stamps) de la dernière version commune aux deux bases, ou
+       * null si elle est inconnue. Un élément dont la date n'est plus celle-là a changé
+       * de ce côté-ci. Comparer les dates à celle de la dernière synchro ne suffisait
+       * pas : une vérification sans rien à échanger la repoussait (le texte de l'autre
+       * machine, écrit avant mais reçu après, était écrasé sans copie de conflit), et
+       * la modification d'une machine dont l'horloge retarde passait pour ancienne.
        */
-      smartMergeBytes(localBytes, remoteBytes, lastSyncedAt = null, deviceName = 'Local', remoteName = 'Distant') {
+      smartMergeBytes(localBytes, remoteBytes, lastSyncedAt = null, deviceName = 'Local', remoteName = 'Distant', base = null) {
         const loc = new this.SQL.Database(localBytes);
         const rem = new this.SQL.Database(remoteBytes);
         const merged = new this.SQL.Database();
+        const known = base && base.notes && base.tasks && base.folders && base.deleted ? base : null;
+        const changed = (kind, row) => known[kind][row.id] !== row.updated_at;
+        /** Version à garder d'un élément présent des deux côtés : celle qui a changé, sinon la plus récente. */
+        const pick = (kind, l, r) => {
+          if (known && changed(kind, l) !== changed(kind, r)) return changed(kind, l) ? l : r;
+          return l.updated_at >= r.updated_at ? l : r;
+        };
 
         try {
           this.registerFunctions(loc);
@@ -3837,6 +4111,9 @@
           this.ensureSyncSchemaOn(loc);
           this.ensureSyncSchemaOn(rem);
           this.createSchemaOn(merged);
+          // Requêtes gardées préparées jusqu'à close(), qui les libère (voir bulk).
+          [loc, rem, merged].forEach(db => this.prepared.set(db, new Map()));
+          merged.run('BEGIN');
 
           // 1. Fusion des tombstones
           const tombMap = new Map();
@@ -3856,25 +4133,49 @@
             return Boolean(t && t.deleted_at > (updatedAt || ''));
           };
 
-          // 2. Fusion des dossiers (N1-N4)
-          const folderMap = new Map();
-          const ingestFolders = (db) => {
-            this.allOn(db, 'SELECT * FROM folders').forEach(f => {
-              const ts = f.updated_at || f.created_at || '';
-              if (!folderMap.has(f.id) || ts > (folderMap.get(f.id).updated_at || folderMap.get(f.id).created_at || '')) {
-                folderMap.set(f.id, { ...f, updated_at: ts });
-              }
-            });
-          };
-          ingestFolders(loc);
-          ingestFolders(rem);
-
-          // Exclure les dossiers supprimés par tombstone
-          for (const [id, f] of [...folderMap.entries()]) {
-            if (isDeleted('folder', id, f.updated_at)) {
-              folderMap.delete(id);
+          /**
+           * Élément supprimé ? twin : sa version de l'autre côté, s'il y est encore. Avec
+           * la version commune, l'heure des machines ne compte plus que si l'une l'a
+           * modifié et l'autre supprimé depuis (le plus récent gagne) : une suppression
+           * nouvelle l'emporte sur un élément inchangé, et un élément restauré sur une
+           * suppression déjà connue.
+           */
+          const isGone = (kind, type, row, twin) => {
+            const t = tombMap.get(`${type}:${row.id}`);
+            if (!t) return false;
+            if (known) {
+              if (twin) return false;
+              const justDeleted = known.deleted[`${type}:${row.id}`] !== t.deleted_at;
+              if (justDeleted !== changed(kind, row)) return justDeleted;
             }
-          }
+            return isDeleted(type, row.id, row.updated_at);
+          };
+
+          /**
+           * La version gardée doit aussi être la plus récente par sa date : les machines
+           * qui fusionneront sans connaître la version commune n'ont que ce repère.
+           */
+          const settle = (type, row, twin) => {
+            const t = tombMap.get(`${type}:${row.id}`);
+            const latest = [twin?.updated_at || '', t?.deleted_at || ''].sort().pop();
+            const ms = Date.parse(latest);
+            if (latest > (row.updated_at || '') && Number.isFinite(ms)) row.updated_at = new Date(ms + 1).toISOString();
+            return row;
+          };
+
+          // 2. Fusion des dossiers (N1-N4)
+          const readFolders = (db) => new Map(this.allOn(db, 'SELECT * FROM folders')
+            .map(f => [f.id, { ...f, updated_at: f.updated_at || f.created_at || '' }]));
+          const locFolders = readFolders(loc);
+          const remFolders = readFolders(rem);
+          const folderMap = new Map();
+          new Set([...locFolders.keys(), ...remFolders.keys()]).forEach(id => {
+            const lf = locFolders.get(id);
+            const rf = remFolders.get(id);
+            const kept = lf && rf ? pick('folders', lf, rf) : (lf || rf);
+            const twin = lf && rf ? (kept === lf ? rf : lf) : null;
+            if (!isGone('folders', 'folder', kept, twin)) folderMap.set(id, settle('folder', kept, twin));
+          });
 
           // Réparer les chaînes de parents orphelins et recalculer la profondeur (1..4).
           // Les profondeurs sont mémorisées : l'ancienne version, en cas de cycle,
@@ -3934,20 +4235,21 @@
             const rn = remNotes.get(id);
 
             if (ln && rn) {
-              const latestTs = ln.updated_at >= rn.updated_at ? ln.updated_at : rn.updated_at;
-              if (isDeleted('note', id, latestTs)) return;
+              const winner = pick('notes', ln, rn);
+              const loser = winner === ln ? rn : ln;
+              if (isGone('notes', 'note', ln.updated_at >= rn.updated_at ? ln : rn, loser)) return;
 
-              const bothEditedSinceSync = lastSyncedAt
-                ? (ln.updated_at > lastSyncedAt && rn.updated_at > lastSyncedAt)
-                : (ln.content !== rn.content);
+              const bothEditedSinceSync = known
+                ? (changed('notes', ln) && changed('notes', rn))
+                : lastSyncedAt
+                  ? (ln.updated_at > lastSyncedAt && rn.updated_at > lastSyncedAt)
+                  : (ln.content !== rn.content);
 
+              notesToInsert.push(settle('note', winner, loser));
               if (bothEditedSinceSync && (ln.content !== rn.content || ln.title !== rn.title)) {
                 // Conflit d'édition concurrente : garder le plus récent et dupliquer l'autre
-                const winner = ln.updated_at >= rn.updated_at ? ln : rn;
-                const loser = winner === ln ? rn : ln;
                 const loserOrigin = winner === ln ? remoteName : deviceName;
                 const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
-                notesToInsert.push(winner);
                 if (existingConflictCopies.has(`${loser.title}\u0000${loser.content}`)) return;
                 notesToInsert.push({
                   ...loser,
@@ -3957,13 +4259,10 @@
                   updated_at: Utils.nowIso()
                 });
                 conflictCopiesCount++;
-              } else {
-                notesToInsert.push(ln.updated_at >= rn.updated_at ? ln : rn);
               }
             } else {
               const single = ln || rn;
-              if (isDeleted('note', id, single.updated_at)) return;
-              notesToInsert.push(single);
+              if (!isGone('notes', 'note', single, null)) notesToInsert.push(settle('note', single, null));
             }
           });
 
@@ -4004,19 +4303,11 @@
           allTaskIds.forEach(id => {
             const lt = locTasks.get(id);
             const rt = remTasks.get(id);
-            let winner, tags;
-            if (lt && rt) {
-              winner = lt.updated_at >= rt.updated_at ? lt : rt;
-              tags = (winner === lt ? locTaskTags.get(id) : remTaskTags.get(id)) || [];
-            } else if (lt) {
-              winner = lt;
-              tags = locTaskTags.get(id) || [];
-            } else {
-              winner = rt;
-              tags = remTaskTags.get(id) || [];
-            }
-            if (isDeleted('task', id, winner.updated_at)) return;
-            winningTasks.push({ task: winner, tags });
+            const winner = lt && rt ? pick('tasks', lt, rt) : (lt || rt);
+            const twin = lt && rt ? (winner === lt ? rt : lt) : null;
+            const tags = (winner === lt ? locTaskTags.get(id) : remTaskTags.get(id)) || [];
+            if (isGone('tasks', 'task', winner, twin)) return;
+            winningTasks.push({ task: settle('task', winner, twin), tags });
           });
 
           const validTaskIds = new Set();
@@ -4086,15 +4377,34 @@
           // modifiée ailleurs après la suppression), si la corbeille a été vidée
           // depuis (tombstone « trash ») ou après 30 jours.
           const trashMap = new Map();
+          const trashTexts = new Map(); // textes d'une même note : corbeilles et version encore vivante
           [loc, rem].forEach(db => {
             this.allOn(db, 'SELECT * FROM notes_trash').forEach(t => {
               const prev = trashMap.get(t.id);
               if (!prev || t.deleted_at > prev.deleted_at) trashMap.set(t.id, t);
+              trashTexts.set(t.id, [...(trashTexts.get(t.id) || []), t]);
             });
           });
           const trashCutoff = this.trashCutoff();
-          trashMap.forEach(t => {
-            if (validNoteIds.has(t.id) || t.deleted_at < trashCutoff || isDeleted('trash', t.id, t.deleted_at)) return;
+          trashMap.forEach(entry => {
+            if (validNoteIds.has(entry.id) || entry.deleted_at < trashCutoff || isDeleted('trash', entry.id, entry.deleted_at)) return;
+            // Une note modifiée sur une machine avant d'être supprimée sur l'autre :
+            // la corbeille en garde le dernier texte, jusqu'ici perdu, et les autres
+            // passent dans ses révisions.
+            const texts = [...trashTexts.get(entry.id), locNotes.get(entry.id), remNotes.get(entry.id)].filter(Boolean);
+            const last = texts.reduce((a, b) => pick('notes', a, b));
+            const others = texts.filter(v => v.content !== last.content);
+            let t = { ...entry, title: last.title, slug: last.slug, content: last.content, frontmatter: last.frontmatter, updated_at: last.updated_at };
+            if (others.length) {
+              let extra = {};
+              try { extra = JSON.parse(entry.extra || '{}') || {}; } catch { extra = {}; }
+              const revisions = (Array.isArray(extra.revisions) ? extra.revisions : []).filter(r => r && r.saved_at);
+              others.forEach(v => {
+                if (!revisions.some(r => r.content === v.content)) revisions.push({ content: v.content || '', saved_at: v.updated_at });
+              });
+              revisions.sort((a, b) => a.saved_at.localeCompare(b.saved_at));
+              t = { ...t, extra: JSON.stringify({ ...extra, revisions }) };
+            }
             this.runOn(merged, `
               INSERT INTO notes_trash (id, folder_id, title, slug, content, frontmatter, pinned, archived, created_at, updated_at, deleted_at, extra)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -4102,7 +4412,8 @@
                 t.created_at, t.updated_at, t.deleted_at, t.extra || '{}']);
           });
 
-          // 6. Insertion des tombstones fusionnés (conservation 90 jours)
+          // 6. Insertion des tombstones fusionnés (conservation 90 jours). Celui d'un
+          // élément gardé est toujours plus ancien que lui (settle) : sans effet.
           const cutoff = new Date(Date.now() - 90 * 24 * 3600 * 1000).toISOString();
           tombMap.forEach(t => {
             if (t.deleted_at >= cutoff) {
@@ -4133,6 +4444,7 @@
             this.syncNoteMetadataOn(merged, n.id, n.content, n.folder_id);
           });
 
+          merged.run('COMMIT');
           return {
             bytes: merged.export(),
             stats: {
