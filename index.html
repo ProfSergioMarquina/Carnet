@@ -2400,6 +2400,46 @@
         }).join('\n');
       },
 
+      /**
+       * Morceaux d'une note qui ne sont pas du texte courant, en positions [début, fin[ :
+       * propriétés, code, images, liens, adresses web et étiquettes. Transformer en
+       * [[lien]] un mot qui s'y trouve casserait l'adresse, l'image ou la propriété.
+       */
+      literalRanges(content) {
+        const ranges = [];
+        // Chaque morceau trouvé est masqué à longueur égale : les positions ne bougent
+        // pas, et le suivant n'est pas cherché dedans (mêmes règles que l'affichage).
+        const hidden = (from, length) => {
+          ranges.push([from, from + length]);
+          return '\u0000'.repeat(length);
+        };
+        const lines = String(content || '').split('\n');
+        const fmLines = this.parseFrontmatter(content).lines;
+        const isCode = this.codeLines(lines, fmLines);
+        let at = 0;
+        let text = lines.map((line, i) => {
+          const from = at;
+          at += line.length + 1;
+          if (i >= fmLines && !isCode[i]) return line;
+          ranges.push([from - 1, at]); // retours à la ligne compris : un titre peut occuper toute la ligne
+          return '\u0000'.repeat(line.length);
+        }).join('\n');
+        const hide = (re, prefixed = false) => {
+          text = text.replace(re, (whole, first, ...rest) => {
+            const offset = rest.find(x => typeof x === 'number');
+            const lead = prefixed ? first : '';
+            return lead + hidden(offset + lead.length, whole.length - lead.length);
+          });
+        };
+        text = text.replace(this.INLINE_CODE_RE, (whole, ticks, code, offset) => (ticks ? hidden(offset, whole.length) : whole));
+        hide(this.IMAGE_RE);
+        hide(this.WIKILINK_RE);
+        hide(this.LINK_RE);
+        hide(/(^|[\s(])https?:\/\/[^\s<>\u0000]+/g, true);
+        hide(this.TAG_RE, true);
+        return ranges;
+      },
+
       TASK_LINE_RE: /^(\s*[-*]\s+\[)([ xX])(\]\s+)(.+)$/,
 
       /**
@@ -3497,6 +3537,22 @@
         this.run('DELETE FROM folders WHERE id = ?', [id]);
         this.resyncNotesMetadata(formerTemplates);
         Storage.scheduleSave();
+      },
+
+      /**
+       * Dossiers dans l'ordre de la barre latérale, chacun suivi de ses sous-dossiers.
+       * Rangés par niveau, « — Brouillons » se lisait sous un dossier qui n'est pas le sien.
+       */
+      folderTree() {
+        const all = this.all('SELECT id, name, depth, parent_id FROM folders ORDER BY sort_order, name');
+        const ids = new Set(all.map(f => f.id));
+        const children = new Map();
+        all.forEach(f => {
+          const parent = ids.has(f.parent_id) ? f.parent_id : null;
+          children.set(parent, [...(children.get(parent) || []), f]);
+        });
+        const branch = (parent) => (children.get(parent) || []).flatMap(f => [f, ...branch(f.id)]);
+        return branch(null);
       },
 
       getFolderPath(folderId) {
@@ -6115,13 +6171,21 @@
         const s = el.selectionStart;
         const e = el.selectionEnd;
         const sel = el.value.slice(s, e);
-        if (sel && el.value.slice(s - before.length, s) === before && el.value.slice(e, e + after.length) === after) {
+        if (sel && el.value.slice(s - before.length, s) === before && el.value.slice(e, e + after.length) === after && !(before === '*' && this.starsAround(el, s, e) === 2)) {
           this.replaceRange(el, s - before.length, e + after.length, sel);
           el.setSelectionRange(s - before.length, s - before.length + sel.length);
           return;
         }
         const inner = sel || placeholder;
         this.insert(el, before + inner + after, before.length, before.length + inner.length);
+      },
+
+      /** Nombre d'astérisques qui entourent [s, e[ : 1 italique, 2 gras (Ctrl+I le remplaçait par de l'italique), 3 les deux. */
+      starsAround(el, s, e) {
+        const v = el.value;
+        let n = 0;
+        while (v[s - 1 - n] === '*' && v[e + n] === '*') n++;
+        return n;
       },
 
       lineInfo(el) {
@@ -6144,6 +6208,27 @@
           el.setSelectionRange(ls, pos);
         }
         this.insert(el, prefix + text, selFrom === null ? null : prefix.length + selFrom, selTo === null ? null : prefix.length + selTo);
+      },
+
+      /**
+       * Remplace le texte sélectionné par le bloc make(texte) = { text, from, to } (from
+       * et to : ce qu'il faut y sélectionner), sur ses propres lignes. Le bloc était
+       * ajouté sous la ligne, avec une copie du texte.
+       */
+      replaceBlock(el, make) {
+        const v = el.value;
+        let s = el.selectionStart;
+        let e = el.selectionEnd;
+        if (v[e - 1] === '\n') e--; // lignes entières sélectionnées : la dernière s'arrête à son texte
+        const ls = v.lastIndexOf('\n', s - 1) + 1;
+        if (!v.slice(ls, s).trim()) s = ls;
+        const le = v.indexOf('\n', e) < 0 ? v.length : v.indexOf('\n', e);
+        if (!v.slice(e, le).trim()) e = le;
+        const block = make(v.slice(s, e));
+        const before = s > ls ? '\n' : '';
+        el.focus();
+        el.setSelectionRange(s, e);
+        this.insert(el, before + block.text + (e < le ? '\n' : ''), before.length + block.from, before.length + block.to);
       },
 
       /** Indente (ou désindente) toutes les lignes touchées par la sélection. */
@@ -6239,16 +6324,7 @@
         if (pos !== el.selectionEnd) { this.closeAc(); return; }
         const before = el.value.slice(Math.max(0, pos - 100), pos);
         let m = before.match(/\[\[([^\][\n|#]*)$/);
-        if (m) {
-          const q = m[1].trim().toLowerCase();
-          const like = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
-          const items = DB.all(`
-            SELECT title, slug FROM notes WHERE archived = 0 AND lower(title) LIKE ? ESCAPE '\\'
-            ORDER BY CASE WHEN lower(title) LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END, updated_at DESC LIMIT 8
-          `, [like, `${q.replace(/[\\%_]/g, '\\$&')}%`]).map(r => ({ label: r.title, value: r.title, slug: r.slug }));
-          if (q && !items.some(i => i.value.toLowerCase() === q)) items.push({ label: `Créer « ${m[1].trim()} »`, value: m[1].trim(), isNew: true });
-          return this.openAc(el, 'link', pos - m[1].length, items);
-        }
+        if (m) return this.openAc(el, 'link', pos - m[1].length, this.linkChoices(m[1].trim()));
         m = before.match(/(?:^|[\s(])#([\p{L}\p{N}_/-]+)$/u);
         if (m) {
           const q = m[1].toLowerCase();
@@ -6262,6 +6338,39 @@
           return this.openAc(el, 'tag', pos - m[1].length, items);
         }
         this.closeAc();
+      },
+
+      /**
+       * Notes proposées après « [[ », par titre ou par alias : { label, value (texte du
+       * lien) }. « Créer » seulement si le lien ne mènerait à aucune note : un alias, un
+       * titre sans ses accents ou celui d'une note archivée passaient pour inconnus.
+       */
+      linkChoices(typed) {
+        const q = typed.toLowerCase();
+        const esc = q.replace(/[\\%_]/g, '\\$&');
+        const first = (name) => (name.toLowerCase().startsWith(q) ? 0 : 1);
+        const items = DB.all(`
+          SELECT id, title, slug FROM notes WHERE archived = 0 AND lower(title) LIKE ? ESCAPE '\\'
+          ORDER BY CASE WHEN lower(title) LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END, updated_at DESC LIMIT 8
+        `, [`%${esc}%`, `${esc}%`]).map(n => ({ id: n.id, name: n.title, label: n.title, value: Utils.wikiLinkText(n.title, n.slug) }));
+        if (!q) return items;
+        DB.all(`
+          SELECT id, title, slug, frontmatter FROM notes
+          WHERE archived = 0 AND id IN (SELECT note_id FROM note_aliases) ORDER BY updated_at DESC
+        `).forEach(n => {
+          let props = {};
+          try { props = JSON.parse(n.frontmatter || '{}'); } catch {}
+          const [target] = Utils.wikiLinkText(n.title, n.slug).split('|');
+          DB.aliasesOf(props).filter(a => a.toLowerCase().includes(q)).forEach(a => {
+            items.push({ id: n.id, name: a, label: `${a} → ${n.title}`, value: `${target}|${a.replace(/[[\]]/g, '')}` });
+          });
+        });
+        items.sort((a, b) => first(a.name) - first(b.name));
+        const shown = items.slice(0, 8);
+        const note = DB.resolveLink(typed);
+        if (!note) shown.push({ label: `Créer « ${typed} »`, value: typed, isNew: true });
+        else if (!shown.some(i => i.id === note.id)) shown.unshift({ label: note.title + (note.archived ? ' (archivée)' : ''), value: typed });
+        return shown;
       },
 
       openAc(el, kind, start, items) {
@@ -6307,13 +6416,15 @@
         if (!item) return;
         if (ac.kind === 'link') {
           const hasClose = el.value.slice(pos, pos + 2) === ']]';
-          const text = item.isNew ? item.value : Utils.wikiLinkText(item.value, item.slug);
-          this.replaceRange(el, ac.start, pos, text + (hasClose ? '' : ']]'));
+          this.replaceRange(el, ac.start, pos, item.value + (hasClose ? '' : ']]'));
           if (hasClose) el.setSelectionRange(el.selectionStart + 2, el.selectionStart + 2);
         } else {
           const nextCh = el.value.charAt(pos);
           this.replaceRange(el, ac.start, pos, item.value + (nextCh && /\s/.test(nextCh) ? '' : ' '));
         }
+        // Le texte inséré rouvrait la liste devant un « ]] » déjà présent : la touche
+        // Entrée suivante choisissait de nouveau une note au lieu d'aller à la ligne.
+        this.closeAc();
       },
 
       /** Position (px) d'un caractère dans un textarea, par un miroir hors écran. */
@@ -6343,6 +6454,7 @@
       async insertImageFiles(el, files) {
         const images = [...files].filter(f => /^image\//.test(f.type));
         if (!images.length) return false;
+        const noteId = App.state.activeNoteId;
         let text = '';
         for (const f of images) {
           try {
@@ -6355,10 +6467,23 @@
             Utils.toast(err.message, 'error');
           }
         }
-        if (text) {
+        if (!text) return true;
+        if (el.isConnected) {
           this.insert(el, text);
           Utils.toast(images.length > 1 ? `${images.length} images ajoutées` : 'Image ajoutée à la note', 'success');
+          return true;
         }
+        // Éditeur refermé pendant la lecture (autre note ouverte, synchro) : le texte
+        // partait dans un champ qui n'est plus affiché, et l'image était perdue.
+        App.flushEditor();
+        const note = DB.get('SELECT title, content FROM notes WHERE id = ?', [noteId]);
+        if (!note) {
+          Utils.toast('La note a été supprimée : l’image reste dans les pièces jointes', 'warn');
+          return true;
+        }
+        DB.updateNote(noteId, { content: `${note.content}${note.content && !note.content.endsWith('\n') ? '\n' : ''}${text}` }, true);
+        Utils.toast(`Image ajoutée à la fin de « ${note.title} »`, 'success');
+        App.refreshNoteView();
         return true;
       }
     };
@@ -6568,6 +6693,15 @@
           }
         });
 
+        // Clic en cours : voir afterClick. Le menu contextuel peut avaler le relâchement ;
+        // une touche frappée montre aussi que le clic est fini.
+        window.addEventListener('pointerdown', (e) => { if (e.button === 0) this.pressing = this.pressing || []; }, true);
+        ['pointerup', 'pointercancel', 'contextmenu', 'keydown'].forEach(type => window.addEventListener(type, () => {
+          const waiting = this.pressing || [];
+          this.pressing = null;
+          waiting.forEach(fn => this.afterClick(fn));
+        }, true));
+
         // Historique de navigation (boutons ← → et Alt+← / Alt+→ du navigateur).
         window.addEventListener('popstate', (e) => {
           const route = e.state || this.parseHash(location.hash);
@@ -6596,8 +6730,9 @@
         // Un titre modifié compris : les [[liens]] entrants gardaient sinon l'ancien,
         // et devenaient des liens brisés à l'ouverture suivante.
         const flushAll = () => {
-          this.commitPendingTitle();
+          const renamed = this.commitPendingTitle();
           Storage.flushSave();
+          if (renamed) this.refreshNoteView();
         };
         window.addEventListener('pagehide', flushAll);
         document.addEventListener('visibilitychange', () => {
@@ -6673,14 +6808,51 @@
         app.classList.toggle('lg:grid-cols-[264px_1fr_296px]', this.state.inspectorOpen);
       },
 
-      /** Quitter une note renommée : aligner son slug et ses liens entrants. */
+      /** Titre modifié : aligner le slug de la note et ses liens entrants. Retourne true si c'est fait. */
       commitPendingTitle() {
         this.flushEditor();
         const id = this.pendingTitleNoteId;
         this.pendingTitleNoteId = null;
-        if (id && DB.syncNoteSlug(id)) {
-          Utils.toast('Note renommée : liens [[…]] entrants mis à jour', 'info');
+        if (!id || !DB.syncNoteSlug(id)) return false;
+        Utils.toast('Note renommée : liens [[…]] entrants mis à jour', 'info');
+        return true;
+      },
+
+      /**
+       * Note ouverte modifiée hors de l'éditeur (liens vers elle-même après un
+       * renommage, image reçue en retard) : montrer son texte sans tout réafficher, pour
+       * garder le curseur. La frappe suivante enregistrait sinon l'ancien par-dessus.
+       */
+      refreshNoteView() {
+        const note = this.state.view === 'note' ? DB.get('SELECT id, content FROM notes WHERE id = ?', [this.state.activeNoteId]) : null;
+        const el = document.getElementById('note-content-input');
+        const preview = document.getElementById('note-preview-pane');
+        if (note && el && el.value !== note.content) {
+          const { selectionStart, selectionEnd, scrollTop } = el;
+          el.value = note.content;
+          el.setSelectionRange(selectionStart, selectionEnd);
+          el.scrollTop = scrollTop;
         }
+        this.afterClick(() => {
+          this.renderSidebar();
+          this.renderInspector();
+          if (note && preview?.isConnected) preview.innerHTML = Markdown.render(el ? el.value : note.content, DB.knownSlugs(), { embedStack: [note.id] });
+        });
+      },
+
+      pressing: null, // affichages qui attendent la fin du clic en cours (voir afterClick)
+
+      /**
+       * Rafraîchit l'affichage une fois fini le clic en cours, s'il y en a un. Le
+       * navigateur abandonne un clic dont le bouton est remplacé entre l'appui et le
+       * relâchement : après un renommage, ou juste après une frappe, cliquer sur un
+       * dossier ou un rétrolien restait sans effet.
+       */
+      afterClick(fn) {
+        setTimeout(() => {
+          if (this.pressing) this.pressing.push(fn);
+          else fn();
+        }, 0);
       },
 
       pendingTitleNoteId: null,
@@ -6788,7 +6960,26 @@
         }
       },
 
+      /**
+       * Filtres sur un dossier ou une étiquette qui n'existent plus (base remplacée,
+       * suppression venue d'une autre machine, dernière tâche étiquetée) : les listes
+       * restaient vides alors que les menus affichaient « Tous les dossiers ».
+       */
+      dropStaleFilters() {
+        const s = this.state;
+        const folder = (id) => DB.get('SELECT name FROM folders WHERE id = ?', [id]);
+        if (s.taskFolderFilter && !folder(s.taskFolderFilter)) s.taskFolderFilter = '';
+        if (s.scheduleFolderFilter && !folder(s.scheduleFolderFilter)) s.scheduleFolderFilter = '';
+        if (s.taskTagFilter && !DB.get('SELECT 1 AS found FROM task_tags WHERE tag = ?', [s.taskTagFilter])) s.taskTagFilter = '';
+        if (s.listFilter?.type === 'folder') {
+          const f = folder(s.listFilter.value);
+          s.listFilter = f ? { ...s.listFilter, label: f.name } : null;
+          if (!f && s.view === 'notes_list') s.view = 'dashboard';
+        }
+      },
+
       renderAll() {
+        this.dropStaleFilters();
         this.renderSidebar();
         this.renderWorkspace();
         this.renderInspector();
@@ -7322,8 +7513,7 @@
           return;
         }
         const path = DB.getFolderPath(note.folder_id);
-        const allFolders = DB.all('SELECT id, name, depth FROM folders ORDER BY depth, name');
-        const slugs = DB.knownSlugs();
+        const allFolders = DB.folderTree();
         const wordCount = (note.content || '').trim().split(/\s+/).filter(Boolean).length;
         const isDaily = /^\d{4}-\d{2}-\d{2}$/.test(note.title.trim());
         const widthLabels = { narrow: 'Étroit', medium: 'Moyen', wide: 'Large' };
@@ -7396,7 +7586,7 @@
                 <textarea id="note-content-input" class="w-full h-full min-h-[340px] p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 font-mono text-[12.5px] leading-relaxed text-zinc-800 dark:text-zinc-200 resize-none focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-600 shadow-[0_1px_2px_rgba(0,0,0,0.02)]" placeholder="Rédigez en Markdown… [[ pour lier une note, # pour une étiquette, - [ ] Tâche @AAAA-MM-JJ !1 ; collez une image pour l'insérer">${Utils.esc(note.content)}</textarea>
               ` : ''}
               ${this.state.editorMode !== 'edit' ? `
-                <div id="note-preview-pane" class="md-preview h-full overflow-y-auto p-6 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 text-[14px] shadow-[0_1px_2px_rgba(0,0,0,0.02)]">${Markdown.render(note.content, slugs, { embedStack: [note.id] })}</div>
+                <div id="note-preview-pane" class="md-preview h-full overflow-y-auto p-6 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 text-[14px] shadow-[0_1px_2px_rgba(0,0,0,0.02)]">${Markdown.render(note.content, DB.knownSlugs(), { embedStack: [note.id] })}</div>
               ` : ''}
             </div>
           </div>
@@ -7415,15 +7605,19 @@
           const titleEl = document.getElementById('note-title-input');
           const contentEl = document.getElementById('note-content-input');
           const newTitle = titleEl ? titleEl.value : note.title;
-          const newContent = contentEl ? contentEl.value : note.content;
-          // Aperçu légèrement différé : les inclusions ![[…]] et images coûtent plus cher.
-          clearTimeout(previewTimer);
-          previewTimer = setTimeout(() => {
+          // Mode « Aperçu » : seul le titre se modifie, le texte reste celui de la base.
+          const newContent = contentEl ? contentEl.value : undefined;
+          if (contentEl) {
+            // Aperçu légèrement différé : les inclusions ![[…]] et images coûtent plus cher.
+            // Celui de cette note seulement : ouverte entre-temps, une autre montrait son texte.
             const preview = document.getElementById('note-preview-pane');
-            if (preview) preview.innerHTML = Markdown.render(newContent, slugs, { embedStack: [note.id] });
-          }, 120);
-          const wc = document.getElementById('note-word-count');
-          if (wc) wc.textContent = `${newContent.trim().split(/\s+/).filter(Boolean).length} mots`;
+            clearTimeout(previewTimer);
+            previewTimer = setTimeout(() => this.afterClick(() => {
+              if (preview?.isConnected) preview.innerHTML = Markdown.render(contentEl.value, DB.knownSlugs(), { embedStack: [note.id] });
+            }), 120);
+            const wc = document.getElementById('note-word-count');
+            if (wc) wc.textContent = `${newContent.trim().split(/\s+/).filter(Boolean).length} mots`;
+          }
           const topTitle = document.getElementById('topbar-view-title');
           if (topTitle) topTitle.textContent = newTitle.trim() || 'Sans titre';
 
@@ -7433,8 +7627,10 @@
             if (this.pendingEditorSave === save) this.pendingEditorSave = null;
             if (!DB.get('SELECT id FROM notes WHERE id = ?', [note.id])) return;
             DB.updateNote(note.id, { title: newTitle, content: newContent }, true);
-            this.renderSidebar();
-            this.renderInspector();
+            this.afterClick(() => {
+              this.renderSidebar();
+              this.renderInspector();
+            });
           };
           this.pendingEditorSave = save;
           editTimer = setTimeout(save, 450);
@@ -7444,20 +7640,7 @@
         titleInput.addEventListener('input', onEdit);
         // Fin de saisie du titre (Entrée / perte du focus) : mise à jour du slug et des liens entrants.
         titleInput.addEventListener('change', () => {
-          this.flushEditor();
-          if (this.pendingTitleNoteId === note.id) {
-            this.pendingTitleNoteId = null;
-            if (DB.syncNoteSlug(note.id)) {
-              Utils.toast('Note renommée : liens [[…]] entrants mis à jour', 'info');
-              this.renderSidebar();
-              this.renderInspector();
-              const preview = document.getElementById('note-preview-pane');
-              const contentEl = document.getElementById('note-content-input');
-              slugs.clear();
-              DB.knownSlugs().forEach(x => slugs.add(x));
-              if (preview) preview.innerHTML = Markdown.render(contentEl ? contentEl.value : note.content, slugs, { embedStack: [note.id] });
-            }
-          }
+          if (this.pendingTitleNoteId === note.id && this.commitPendingTitle()) this.refreshNoteView();
         });
         const contentInput = document.getElementById('note-content-input');
         if (contentInput) {
@@ -7541,16 +7724,38 @@
             break;
           }
           case 'wikilink': Editor.wrap(el, '[[', ']]', 'Titre de la note'); Editor.handleInput(el); break;
-          case 'embed': Editor.insertBlock(el, `![[${sel || 'Titre de la note'}]]`, 3, 3 + (sel || 'Titre de la note').length); break;
+          case 'embed':
+            if (sel.trim() && !sel.includes('\n')) Editor.replaceBlock(el, t => ({ text: `![[${t.trim()}]]`, from: 3, to: 3 + t.trim().length }));
+            else Editor.insertBlock(el, '![[Titre de la note]]', 3, 19);
+            break;
           case 'link':
             if (/^https?:\/\//.test(sel)) Editor.insert(el, `[lien](${sel})`, 1, 5);
             else Editor.insert(el, `[${sel || 'texte'}](https://)`, (sel || 'texte').length + 3, (sel || 'texte').length + 11);
             break;
           case 'image': document.getElementById('note-image-input')?.click(); break;
-          case 'task': Editor.insertBlock(el, `- [ ] ${sel}`, 6, 6 + sel.length); break;
-          case 'callout': Editor.insertBlock(el, `> [!note] Titre\n> ${sel || 'Contenu'}`, 10, 15); break;
+          case 'task':
+            if (!sel.trim()) { Editor.insertBlock(el, '- [ ] ', 6, 6); break; }
+            // Une tâche par ligne : la première seule en devenait une.
+            Editor.replaceBlock(el, t => {
+              const text = t.split('\n').map(line => (!line.trim() || Markdown.TASK_LINE_RE.test(line) ? line
+                : line.replace(/^(\s*)(?:(?:[-*+]|\d+[.)])\s+)?/, '$1- [ ] '))).join('\n');
+              return { text, from: text.length, to: text.length };
+            });
+            break;
+          case 'callout':
+            if (!sel.trim()) { Editor.insertBlock(el, '> [!note] Titre\n> Contenu', 10, 15); break; }
+            // « > » devant chaque ligne : les suivantes sortaient de l'encadré.
+            Editor.replaceBlock(el, t => ({ text: '> [!note] Titre\n' + t.split('\n').map(line => `> ${line}`.trimEnd()).join('\n'), from: 10, to: 15 }));
+            break;
           case 'table': Editor.insertBlock(el, '| Colonne 1 | Colonne 2 |\n| --- | --- |\n| | |\n', 2, 11); break;
-          case 'code': Editor.insertBlock(el, '```\n' + (sel || '') + '\n```\n', 4, 4 + sel.length); break;
+          case 'code':
+            if (!sel.trim()) { Editor.insertBlock(el, '```\n\n```\n', 4, 4); break; }
+            Editor.replaceBlock(el, t => {
+              // Clôture plus longue que celles du texte cité, qui la refermeraient.
+              const fence = '`'.repeat(Math.max(3, ...(t.match(/`{3,}/g) || []).map(run => run.length + 1)));
+              return { text: `${fence}\n${t}\n${fence}`, from: fence.length + 1, to: fence.length + 1 + t.length };
+            });
+            break;
           case 'props':
             if (/^---\r?\n/.test(el.value)) { el.setSelectionRange(4, 4); break; }
             el.setSelectionRange(0, 0);
@@ -7649,7 +7854,7 @@
 
       openTemplatePicker(folderId = null) {
         const templates = this.listTemplates();
-        const folders = DB.all('SELECT id, name, depth FROM folders ORDER BY depth, name');
+        const folders = DB.folderTree();
         const fieldClass = 'w-full px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-400';
         if (!templates.length) {
           this.openModal('Nouvelle note depuis un modèle', `
@@ -7719,9 +7924,9 @@
 
       /* ---- VUE 3 : GESTION DES TÂCHES ---- */
       renderTasksView(container) {
-        const folders = DB.all('SELECT id, name, depth, parent_id FROM folders ORDER BY depth, name');
-        // Chemin de chaque dossier, de la racine au dossier lui-même : le tri
-        // par profondeur garantit que le parent est connu avant ses enfants.
+        const folders = DB.folderTree();
+        // Chemin de chaque dossier, de la racine au dossier lui-même : dans cet
+        // ordre, le parent est connu avant ses enfants.
         const folderPaths = new Map();
         folders.forEach(f => {
           const parent = f.parent_id ? folderPaths.get(f.parent_id) : null;
@@ -7813,7 +8018,7 @@
                 <button onclick="App.openTaskModal('${Utils.escAttrJs(t.id)}')" class="text-left font-medium hover:underline ${t.status === 'done' ? 'line-through text-zinc-400' : 'text-zinc-900 dark:text-zinc-100'}">${Utils.esc(t.title)}</button>
                 <div class="flex flex-wrap items-center gap-2 mt-1.5 text-[11px] text-zinc-500">
                   ${Utils.priorityBadge(t.priority)}
-                  ${t.due_date ? `<span class="tabular-nums ${t.due_date < Utils.todayStr(0) && t.status !== 'done' ? 'text-rose-600 dark:text-rose-400 font-medium' : ''}">Éch. ${Utils.formatDateShort(t.due_date)}</span>` : ''}
+                  ${t.due_date ? `<span class="tabular-nums ${t.due_date < Utils.todayStr(0) && !['done', 'cancelled'].includes(t.status) ? 'text-rose-600 dark:text-rose-400 font-medium' : ''}">Éch. ${Utils.formatDateShort(t.due_date)}</span>` : ''}
                   ${t.scheduled_date ? `<span class="tabular-nums">Plan. ${Utils.formatDateShort(t.scheduled_date)}</span>` : ''}
                   ${t.recurrence ? `<span class="inline-flex items-center gap-1 text-zinc-500">${Icons.repeat} ${Utils.esc(Utils.recurrenceLabel(t.recurrence, t.recurrence_rule))}</span>` : ''}
                   ${t.sub_total > 0 ? `<span class="font-mono tabular-nums px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-[10px]">${t.sub_done}/${t.sub_total}</span>` : ''}
@@ -8072,24 +8277,32 @@
         }
         this.flushEditor();
         let n = 0;
+        let kept = 0;
         // Ordre inverse des positions : supprimer une ligne Markdown ne décale
         // pas celles des autres tâches de la même note encore à traiter.
         const rows = ids.map(id => DB.get('SELECT * FROM tasks WHERE id = ?', [id])).filter(Boolean)
           .sort((a, b) => (b.position || 0) - (a.position || 0));
         rows.forEach(t => {
+          // Une tâche issue d'une note est rangée avec elle : l'action ne changeait
+          // rien, mais la comptait parmi les tâches mises à jour.
+          if (kind === 'folder' && t.source === 'markdown') { kept++; return; }
           if (kind === 'delete-confirmed') DB.deleteTask(t.id);
           else if (kind === 'status') DB.setTaskStatus(t.id, value);
           else if (kind === 'priority') DB.updateTask(t.id, { priority: parseInt(value, 10) });
           else if (kind === 'folder') DB.updateTask(t.id, { folder_id: value === '__none' ? null : value });
           else if (kind === 'due') DB.updateTask(t.id, { due_date: value });
           else if (kind === 'shift') {
-            const base = t.due_date || Utils.todayStr(0);
-            DB.updateTask(t.id, { due_date: Utils.shiftDay(base, value), scheduled_date: t.scheduled_date ? Utils.shiftDay(t.scheduled_date, value) : null });
+            // Décale les dates que la tâche a déjà ; seulement planifiée, elle recevait
+            // aussi une échéance.
+            const shift = (day) => (day ? Utils.shiftDay(day, value) : null);
+            const undated = !t.due_date && !t.scheduled_date;
+            DB.updateTask(t.id, { due_date: shift(undated ? Utils.todayStr(0) : t.due_date), scheduled_date: shift(t.scheduled_date) });
           } else return;
           n++;
         });
         if (kind === 'delete-confirmed') this.state.taskSelection.clear();
-        Utils.toast(`${n} tâche(s) mise(s) à jour`, 'success');
+        if (n) Utils.toast(`${n} tâche(s) ${kind === 'delete-confirmed' ? 'supprimée(s)' : 'mise(s) à jour'}`, 'success');
+        if (kept) Utils.toast(`${kept} tâche(s) issue(s) de notes non déplacée(s) : leur dossier est celui de leur note`, 'info');
         this.renderAll();
       },
 
@@ -8103,7 +8316,7 @@
 
       /* ---- VUE 4 : ÉCHÉANCIER (liste chronologique, semaine, mois) ---- */
       renderScheduleView(container) {
-        const folders = DB.all('SELECT id, name, depth FROM folders ORDER BY depth, name');
+        const folders = DB.folderTree();
         const mode = ['list', 'week', 'month'].includes(Prefs.get('scheduleMode')) ? Prefs.get('scheduleMode') : 'list';
         const params = [];
         let cte = '';
@@ -8858,7 +9071,7 @@
           <section class="space-y-1.5 pt-4 border-t border-zinc-200/80 dark:border-zinc-800">
             <h3 class="font-semibold uppercase tracking-wider text-[10px] text-zinc-400">Table des matières</h3>
             ${toc.length ? toc.map(h => `
-              <button onclick="document.getElementById('${Utils.escAttrJs(h.id)}')?.scrollIntoView({behavior:'smooth'})" class="block text-left text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 truncate w-full py-0.5 transition-colors" style="padding-left:${(h.level - 1) * 10}px">${Utils.esc(h.text)}</button>
+              <button onclick="App.goToHeading('${Utils.escAttrJs(h.id)}', ${h.line})" class="block text-left text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 truncate w-full py-0.5 transition-colors" style="padding-left:${(h.level - 1) * 10}px">${Utils.esc(h.text)}</button>
             `).join('') : '<p class="text-zinc-400">Aucun titre.</p>'}
           </section>
 
@@ -8878,22 +9091,38 @@
         `;
       },
 
+      /** Table des matières : va au titre dans l'aperçu ou, en mode « Édition », dans le texte. */
+      goToHeading(id, line) {
+        const heading = document.getElementById(id);
+        if (heading) {
+          heading.scrollIntoView({ behavior: 'smooth' });
+          return;
+        }
+        const el = document.getElementById('note-content-input');
+        if (!el) return;
+        const at = el.value.split('\n').slice(0, line).reduce((n, l) => n + l.length + 1, 0);
+        el.focus();
+        el.setSelectionRange(at, at);
+        el.scrollTop = Editor.caretCoords(el, at).top - 20;
+      },
+
       /**
-       * Position de la première mention « mot entier » de title dans content,
-       * hors [[liens]] et hors code ; -1 si absente.
+       * Position de la première mention « mot entier » de title dans content, hors de
+       * ce qui n'est pas du texte (voir Markdown.literalRanges) ; -1 si absente. Un
+       * titre peut lui-même contenir du `code` ou une étiquette (« Réunion #3 »).
        */
       findMention(content, title) {
         const text = String(content || '');
         const escaped = title.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         if (!escaped) return -1;
-        const protectedRanges = [];
-        const prot = /\[\[[^\]]*\]\]|```[\s\S]*?```|`[^`\n]+`/g;
+        const re = new RegExp(`(^|[^\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'giu');
+        let ranges = null;
         let m;
-        while ((m = prot.exec(text)) !== null) protectedRanges.push([m.index, m.index + m[0].length]);
-        const re = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'giu');
         while ((m = re.exec(text)) !== null) {
-          const at = m.index;
-          if (!protectedRanges.some(([a, b]) => at >= a && at < b)) return at;
+          const at = m.index + m[1].length;
+          const end = m.index + m[0].length;
+          ranges = ranges || Markdown.literalRanges(text);
+          if (!ranges.some(([a, b]) => a < end && b > at && (a < at || b > end))) return at;
         }
         return -1;
       },
@@ -9131,9 +9360,6 @@
           SELECT id FROM tree
         `, [id]).map(r => r.id));
         DB.deleteFolder(id);
-        // Filtres pointant vers un dossier supprimé : revenir à « tous ».
-        if (removed.has(this.state.taskFolderFilter)) this.state.taskFolderFilter = '';
-        if (removed.has(this.state.scheduleFolderFilter)) this.state.scheduleFolderFilter = '';
         removed.forEach(fid => this.state.expandedFolders.delete(fid));
         this.closeModal();
         if (this.state.view === 'notes_list' && this.state.listFilter?.type === 'folder' && removed.has(this.state.listFilter.value)) {
@@ -9302,8 +9528,6 @@
         try { await Backups.create(DB.exportBytes(), 'Avant création d’une base vide'); } catch {}
         DB.createEmpty();
         this.state.activeNoteId = null;
-        this.state.taskFolderFilter = '';
-        this.state.scheduleFolderFilter = '';
         this.state.listFilter = null;
         this.closeModal();
         this.navigate('dashboard');
@@ -9329,8 +9553,10 @@
           this.renderAll();
           return;
         }
-        const folders = DB.all('SELECT id, name, depth FROM folders ORDER BY depth, name');
-        const notes = DB.all('SELECT id, title FROM notes WHERE archived = 0 ORDER BY title');
+        const folders = DB.folderTree();
+        // La note de la tâche, même archivée : absente de la liste, « Aucune » était
+        // sélectionné et enregistrer la tâche la détachait de sa note.
+        const notes = DB.all('SELECT id, title, archived FROM notes WHERE archived = 0 OR id = ? ORDER BY title', [task ? task.note_id : prefillNoteId]);
         const taskTags = task ? DB.all('SELECT tag FROM task_tags WHERE task_id = ?', [task.id]).map(r => r.tag).join(', ') : '';
         // Tâche extraite du Markdown : seuls les champs représentables dans la ligne
         // « - [ ] titre @échéance >planif !prio #tag » sont modifiables.
@@ -9394,7 +9620,7 @@
                 <label class="block text-[11px] font-medium text-zinc-500 mb-1">Note liée</label>
                 <select id="tf-note" ${mdLock} class="${fieldClass}">
                   <option value="">Aucune</option>
-                  ${notes.map(n => `<option value="${Utils.esc(n.id)}" ${(task ? task.note_id : prefillNoteId) === n.id ? 'selected' : ''}>${Utils.esc(n.title)}</option>`).join('')}
+                  ${notes.map(n => `<option value="${Utils.esc(n.id)}" ${(task ? task.note_id : prefillNoteId) === n.id ? 'selected' : ''}>${Utils.esc(n.title)}${n.archived ? ' (archivée)' : ''}</option>`).join('')}
                 </select>
               </div>
               <div>
@@ -9979,7 +10205,7 @@ respond @options 204`
       openMoveNoteModal(noteId) {
         const note = DB.get('SELECT id, title, folder_id FROM notes WHERE id = ?', [noteId]);
         if (!note) return;
-        const folders = DB.all('SELECT id, name, depth FROM folders ORDER BY depth, name');
+        const folders = DB.folderTree();
         this.openModal(`Déplacer « ${note.title} »`, `
           <div class="space-y-1 max-h-80 overflow-y-auto">
             <button onclick="App.closeModal(); App.moveNoteToFolder('${Utils.escAttrJs(noteId)}', null)" class="w-full text-left px-3 py-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 ${!note.folder_id ? 'font-semibold' : ''}">Boîte de réception</button>
@@ -9992,6 +10218,10 @@ respond @options 204`
         this.promptText('Ajouter une étiquette', 'projet/alpha', '', (val) => {
           const tag = val.replace(/^#+/, '').trim().replace(/\s+/g, '-');
           if (!tag) return;
+          if (!Markdown.TAG_ONLY_RE.test(tag)) {
+            Utils.toast(`« ${tag} » ne peut pas être une étiquette : lettres, chiffres, « - », « _ » et « / » seulement`, 'error');
+            return;
+          }
           this.flushEditor();
           const n = DB.get('SELECT content FROM notes WHERE id = ?', [noteId]);
           if (!n) return;
@@ -10044,7 +10274,7 @@ respond @options 204`
             { label: `Placer « ${activeNote.title} » dans la corbeille`, hint: 'Note', action: () => this.trashNote(activeNote.id) }
           );
         }
-        const folders = DB.all('SELECT id, name, depth FROM folders ORDER BY depth, name')
+        const folders = DB.folderTree()
           .map(f => ({ label: `Dossier : ${f.name}`, hint: `N${f.depth}`, action: () => this.openFolderNotes(f.id, f.name) }));
         const saved = DB.all('SELECT id, name, query FROM saved_searches ORDER BY name')
           .map(r => ({ label: `Recherche : ${r.name}`, hint: 'Enregistrée', action: () => this.runSearch(r.query) }));
@@ -10428,7 +10658,7 @@ respond @options 204`
 
       openImportModal() {
         const btn = 'flex-1 px-3 py-2.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 font-medium transition-colors text-center cursor-pointer';
-        const folders = DB.all('SELECT id, name, depth FROM folders ORDER BY depth, name');
+        const folders = DB.folderTree();
         this.openModal('Importer des notes Markdown', `
           <div class="space-y-4">
             <p class="text-zinc-600 dark:text-zinc-400 leading-relaxed">Importez des fichiers <code class="font-mono">.md</code>, un dossier entier (coffre Obsidian…) ou une archive <code class="font-mono">.zip</code>. L’arborescence est recréée (4 niveaux au plus, les niveaux suivants sont regroupés) et les images référencées deviennent des pièces jointes.</p>
