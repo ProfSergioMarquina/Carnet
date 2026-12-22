@@ -1075,6 +1075,7 @@
         }
       },
 
+      /** Retourne false si l'instantané n'a pas pu être écrit (stockage plein…). */
       async savePreSyncSnapshot(uint8Array, reason = 'Avant synchro WebDAV') {
         try {
           await this.putItem(this.BACKUP_KEY, uint8Array);
@@ -1083,8 +1084,10 @@
             size: uint8Array.byteLength,
             reason
           });
+          return true;
         } catch (err) {
           console.warn('Impossible de sauver l’instantané pré-synchro :', err);
+          return false;
         }
       },
 
@@ -1413,11 +1416,16 @@
           // navigateur est gardée dans les sauvegardes automatiques. C'est une autre
           // base : la synchro l'envoyait sans rien demander par-dessus le fichier
           // WebDAV de l'ancienne (serveur.py relancé avec un autre --fichier…).
-          WebDAV.resetSyncBaseline();
           if (!Storage.isPristine()) {
-            try { await Backups.create(cache, `Avant ouverture de ${this.shortLabel()}`); } catch {}
+            try {
+              await Backups.keep(cache, `Avant ouverture de ${this.shortLabel()}`);
+            } catch (err) {
+              this.fail(new Error(`${this.shortLabel()} n’a pas été ouvert : ${err.message}`), { quiet: true });
+              return out;
+            }
             out.notice = 'replaced';
           }
+          WebDAV.resetSyncBaseline();
           return useRemote();
         }
         const localChanged = cacheHash !== this.base.hash;
@@ -1648,6 +1656,15 @@
         const label = this.shortLabel();
         const unknownBase = !this.base.hash;
         const localChanged = unknownBase || snap.hash !== this.base.hash;
+        if (unknownBase && !Storage.isPristine()) {
+          // Fichier jamais associé à cette base (le serveur en utilise un autre) :
+          // il fait foi ; la base locale est gardée dans les sauvegardes automatiques.
+          try {
+            await Backups.keep(snap.bytes, `Avant ouverture de ${label}`);
+          } catch (err) {
+            throw new Error(`${label} n’a pas été ouvert : ${err.message}`);
+          }
+        }
         App.flushEditor();
         if (Storage.changeCounter !== snap.counter) {
           // Saisie pendant la lecture : recommencer avec la version à jour.
@@ -1664,13 +1681,10 @@
         }
         const local = DB.exportBytes();
         if (unknownBase) {
-          // Fichier jamais associé à cette base (le serveur en utilise un autre) :
-          // il fait foi ; la base locale est gardée dans les sauvegardes automatiques.
           this.base = { ...this.base, ...remoteState, syncedAt: Utils.nowIso() };
           this.writeMarker();
           const saving = DB.loadFromUint8(remote.bytes, { unrelated: true });
           App.afterDatabaseReplaced();
-          try { await Backups.create(local, `Avant ouverture de ${label}`); } catch {}
           await saving;
           Utils.toast(`Base ouverte depuis ${label} ; la version précédente de ce navigateur est dans Réglages → Sauvegardes.`, 'info');
           return 'replaced';
@@ -2004,30 +2018,38 @@
           return;
         }
         this.adoptCtx = null;
-        App.closeModal('adopt');
-        let file;
+        let file, bytes, tag, check, fileHash, local;
         try {
-          file = await handle.getFile();
-        } catch (err) {
-          Utils.toast(`Lecture de ${handle.name} impossible : ${err.message}`, 'error');
-          return;
-        }
-        const tag = `${file.lastModified}:${file.size}`;
-        const bytes = file.size > 0 ? new Uint8Array(await file.arrayBuffer()) : null;
-        const check = bytes ? DB.inspectBytes(bytes) : null;
-        if (check && !check.ok) {
-          Utils.toast(`${handle.name} n’est pas une base Carnet`, 'error');
-          return;
-        }
-        const fileHash = bytes ? await WebDAV.sha256Hex(bytes) : null;
-        App.flushEditor();
-        await Storage.flushSave();
-        const local = DB.exportBytes();
-        if (!bytes || choice === 'local') {
-          if (bytes) {
-            // Contenu remplacé : il reste dans les sauvegardes automatiques.
-            try { await Backups.create(bytes, `Ancien contenu de ${handle.name}`); } catch {}
+          try {
+            file = await handle.getFile();
+            tag = `${file.lastModified}:${file.size}`;
+            bytes = file.size > 0 ? new Uint8Array(await file.arrayBuffer()) : null;
+          } catch (err) {
+            throw new Error(`Lecture de ${handle.name} impossible : ${err.message}`);
           }
+          check = bytes ? DB.inspectBytes(bytes) : null;
+          if (check && !check.ok) throw new Error(`${handle.name} n’est pas une base Carnet`);
+          fileHash = bytes ? await WebDAV.sha256Hex(bytes) : null;
+          App.flushEditor();
+          await Storage.flushSave();
+          local = DB.exportBytes();
+          // Contenu remplacé (celui du fichier, ou la base de ce navigateur) : gardé dans
+          // les sauvegardes d'abord. Il était perdu quand le stockage est plein.
+          if (bytes && choice !== 'merge') {
+            try {
+              if (choice === 'file') await Backups.keepCurrent(`Avant ouverture de ${handle.name}`);
+              else await Backups.keep(bytes, `Ancien contenu de ${handle.name}`);
+            } catch (err) {
+              throw new Error(`${handle.name} n’a pas été ${choice === 'file' ? 'ouvert' : 'modifié'} : ${err.message}`);
+            }
+          }
+        } catch (err) {
+          Utils.toast(err.message, 'error');
+          return;
+        } finally {
+          App.closeModal('adopt');
+        }
+        if (!bytes || choice === 'local') {
           await this.attach(handle, { hash: fileHash, tag });
           Storage.saveBuffer(DB.exportBytes(), { skipAutoPush: true, keepPristine: true });
           Utils.toast(`Les données sont maintenant enregistrées dans ${handle.name}`, 'success');
@@ -2036,7 +2058,6 @@
           const saving = DB.loadFromUint8(bytes, { skipAutoPush: true, unrelated: true });
           App.state.activeNoteId = null;
           App.navigate('dashboard');
-          try { await Backups.create(local, `Avant ouverture de ${handle.name}`); } catch {}
           await saving;
           Utils.toast(`${handle.name} ouvert ; l’ancienne base de ce navigateur est dans Réglages → Sauvegardes`, 'success');
         } else {
@@ -2549,6 +2570,16 @@
         return '';
       },
 
+      /**
+       * Titre de la note visée par un lien vers un fichier Markdown, tel qu'en écrivent
+       * Obsidian ou Notion (« [voir](../Projets/Mon%20plan.md#but) ») ; '' sinon.
+       */
+      fileNote(href) {
+        const m = href.match(/^(?![a-z][a-z0-9+.-]*:)(?:[^?#]*\/)?([^?#/]+)\.(?:md|markdown)(?:[?#]|$)/i);
+        if (!m) return '';
+        try { return decodeURIComponent(m[1]); } catch { return m[1]; }
+      },
+
       CALLOUTS: {
         note: { label: 'Note', cls: 'callout-blue' },
         info: { label: 'Info', cls: 'callout-blue' },
@@ -2673,8 +2704,13 @@
             const label = swap(emphasis(Utils.esc(text)), 'label');
             const href = this.safeUrl(source(dest));
             if (!href) return stash(whole, label);
-            const external = /^(https?:|mailto:)/i.test(href);
-            return stash(whole, `<a href="${Utils.esc(href)}" class="md-link"${external ? ' target="_blank" rel="noopener noreferrer"' : ''}${title ? ` title="${Utils.esc(source(title))}"` : ''}>${label}</a>`, label);
+            const note = this.fileNote(href);
+            if (note && existingSlugsSet.has(Utils.slugify(note))) {
+              return stash(whole, `<span class="wikilink" data-wikilink="${Utils.esc(note)}" title="Ouvrir la note">${label}</span>`, label);
+            }
+            // Nouvel onglet, sauf pour une ancre : une adresse relative (« doc/plan.pdf »)
+            // s'ouvrait à la place de Carnet.
+            return stash(whole, `<a href="${Utils.esc(href)}" class="md-link"${href.startsWith('#') ? '' : ' target="_blank" rel="noopener noreferrer"'}${title ? ` title="${Utils.esc(source(title))}"` : ''}>${label}</a>`, label);
           });
           // Le jeton \u0000N\u0000 d'un code ou d'un lien accolé n'appartient pas à
           // l'adresse : avalé, il ressortait en caractères nuls dans le lien.
@@ -5564,7 +5600,12 @@
        */
       async applyRemoteBytes(prevLocalBytes, remoteBytes, etag, lastModified, reason, guard = false) {
         const remHash = await this.sha256Hex(remoteBytes);
-        await Storage.savePreSyncSnapshot(prevLocalBytes, reason);
+        const kept = await Storage.savePreSyncSnapshot(prevLocalBytes, reason);
+        // Avec guard, la version locale est déjà sur le serveur ; sinon ses modifications
+        // disparaissaient, alors que le message les disait « conservées ».
+        if (!kept && !guard) {
+          throw new Error('Version distante non appliquée : la version locale n’a pas pu être gardée (stockage du navigateur plein ?). Exportez-la, ou libérez de la place.');
+        }
         App.flushEditor();
         if (guard && Storage.changeCounter !== this.counter) return false;
         const saving = DB.loadFromUint8(remoteBytes, {
@@ -5819,18 +5860,51 @@
         const savedAt = Utils.nowIso();
         // Suffixe unique : deux copies de la même milliseconde partageaient la clé.
         const key = `auto_backup_${savedAt}_${Utils.uuid().slice(0, 8)}`;
+        const keep = Math.max(1, parseInt(Prefs.get('backupKeep'), 10) || 10);
         // Lecture stricte : un index illisible passait pour vide, et la nouvelle copie
         // y remplaçait toutes les précédentes.
         let idx = (await Storage.readItems([this.INDEX_KEY]))[0] || [];
-        await Storage.putItem(key, bytes);
+        try {
+          await Storage.putItem(key, bytes);
+        } catch (err) {
+          // Stockage plein : supprimer d'abord les copies que celle-ci remplace. Plus aucune
+          // n'était créée sinon, même après avoir demandé d'en garder moins.
+          const replaced = idx.slice(Math.max(1, keep - 1));
+          if (err?.name !== 'QuotaExceededError' || !replaced.length) throw err;
+          idx = idx.slice(0, -replaced.length);
+          await Storage.putItem(this.INDEX_KEY, idx);
+          for (const r of replaced) await Storage.deleteItem(r.key);
+          await Storage.putItem(key, bytes);
+        }
         idx.unshift({ key, savedAt, size: bytes.byteLength, reason });
-        const keep = Math.max(1, parseInt(Prefs.get('backupKeep'), 10) || 10);
         const removed = idx.slice(keep);
         idx = idx.slice(0, keep);
         await Storage.putItem(this.INDEX_KEY, idx);
         for (const r of removed) await Storage.deleteItem(r.key);
         this.lastAt = Date.now();
         return idx;
+      },
+
+      /**
+       * Copie d'une base sur le point d'être remplacée. Sans elle, le contenu serait perdu :
+       * l'erreur doit arrêter l'appelant (elle était ignorée, stockage plein par exemple).
+       */
+      async keep(bytes, reason) {
+        try {
+          await this.create(bytes, reason);
+        } catch (err) {
+          console.warn('Sauvegarde impossible :', err);
+          throw new Error(`la copie de sécurité n’a pas pu être faite (${this.reasonOf(err)})`);
+        }
+      },
+
+      /** Base ouverte, avant de la remplacer. Vierge, elle n'a rien à perdre (et IndexedDB peut manquer). */
+      async keepCurrent(reason) {
+        if (!Storage.isPristine()) await this.keep(DB.exportBytes(), reason);
+      },
+
+      reasonOf(err) {
+        return err?.name === 'QuotaExceededError' ? 'stockage du navigateur plein' : (err?.message || err?.name || 'erreur inconnue');
       },
 
       /** Appelée après chaque sauvegarde locale : une copie par intervalle au plus. */
@@ -5865,9 +5939,9 @@
         App.commitPendingTitle();
         await Storage.flushSave({ skipAutoPush: true });
         try {
-          await this.create(DB.exportBytes(), reason);
+          await this.keepCurrent(reason);
         } catch (err) {
-          Utils.toast(`Rien n’a été remplacé : la base actuelle n’a pas pu être copiée dans les sauvegardes (${err.message || err.name})`, 'error');
+          Utils.toast(`Restauration impossible : ${err.message}`, 'error');
           return false;
         }
         try {
@@ -6151,17 +6225,28 @@
       },
 
       notify(title, body, taskId) {
+        const options = { body, tag: 'carnet-' + (taskId || 'resume') };
         try {
-          const n = new Notification(title, { body, tag: 'carnet-' + (taskId || 'resume') });
+          const n = new Notification(title, options);
           n.onclick = () => {
             window.focus();
-            if (taskId) App.openTaskModal(taskId);
-            else App.navigate('schedule');
+            this.open(taskId);
             n.close();
           };
         } catch (err) {
-          console.warn('Notification impossible :', err);
+          // Chrome sur Android n'accepte que les notifications du service worker (clic : voir
+          // sw.js) : les rappels, activés dans les réglages, ne s'y affichaient jamais.
+          if (!navigator.serviceWorker) return console.warn('Notification impossible :', err);
+          navigator.serviceWorker.ready
+            .then(reg => reg.showNotification(title, { ...options, data: { taskId } }))
+            .catch(e => console.warn('Notification impossible :', e));
         }
+      },
+
+      /** Clic sur un rappel. */
+      open(taskId) {
+        if (taskId) App.openTaskModal(taskId);
+        else App.navigate('schedule');
       }
     };
 
@@ -6668,19 +6753,18 @@
             if (!WebDAV.isValidSqlite(uint8)) {
               throw new Error('En-tête SQLite 3 invalide.');
             }
-            this.flushEditor();
-            this.pendingEditorSave = null;
+            this.commitPendingTitle();
             const check = DB.inspectBytes(uint8);
             if (!check.ok) throw new Error(`ce n’est pas une base Carnet (${check.error}).`);
             await Storage.flushSave();
-            try { await Backups.create(DB.exportBytes(), `Avant import de ${file.name}`); } catch {}
+            await Backups.keepCurrent(`Avant import de ${file.name}`);
             // Ne pas écraser silencieusement le fichier WebDAV partagé avec la base importée.
             await DB.loadFromUint8(uint8, { unrelated: true });
             this.state.activeNoteId = null;
             this.navigate('dashboard');
             Utils.toast(`Base « ${file.name} » importée`, 'success');
           } catch (err) {
-            Utils.toast(`Fichier SQLite invalide : ${err.message}`, 'error');
+            Utils.toast(`Import impossible : ${err.message}`, 'error');
           }
           e.target.value = '';
         });
@@ -7714,6 +7798,17 @@
           previewPane.addEventListener('click', (e) => {
             const wl = e.target.closest('[data-wikilink]');
             if (wl) { this.openOrCreateWikiLink(wl.dataset.wikilink); return; }
+            const anchor = e.target.closest('a[href^="#"]');
+            if (anchor) {
+              // « [voir](#ma-section) » n'allait pas au titre, et remplaçait l'adresse de la
+              // note : la page rechargée revenait au tableau de bord.
+              e.preventDefault();
+              let name = anchor.getAttribute('href').slice(1);
+              try { name = decodeURIComponent(name); } catch {}
+              [...previewPane.querySelectorAll('h1, h2, h3, h4, h5, h6')]
+                .find(h => Utils.slugify(h.textContent) === Utils.slugify(name))?.scrollIntoView({ behavior: 'smooth' });
+              return;
+            }
             const tg = e.target.closest('[data-tag]');
             if (tg) { this.openFilterList('tag', tg.dataset.tag, '#' + tg.dataset.tag); return; }
             const pv = e.target.closest('[data-prop-key]');
@@ -9552,13 +9647,16 @@
       },
 
       async replaceDatabase() {
-        this.flushEditor();
-        this.pendingEditorSave = null;
-        this.pendingTitleNoteId = null;
+        this.commitPendingTitle();
         // La base remplacée (et, en mode fichier, le contenu du fichier) reste
         // récupérable dans les sauvegardes automatiques.
         await Storage.flushSave({ skipAutoPush: true });
-        try { await Backups.create(DB.exportBytes(), 'Avant création d’une base vide'); } catch {}
+        try {
+          await Backups.keepCurrent('Avant création d’une base vide');
+        } catch (err) {
+          Utils.toast(`Base vide non créée : ${err.message}`, 'error');
+          return;
+        }
         DB.createEmpty();
         this.state.activeNoteId = null;
         this.state.listFilter = null;
@@ -9746,14 +9844,17 @@
             Utils.toast('Le titre de la tâche est vide.', 'error');
             return;
           }
+          const tags = [...new Set(document.getElementById('tf-tags').value.split(',')
+            .map(s => Markdown.tagKey(s.trim().replace(/^#+/, '').replace(/\s+/g, '-'))).filter(Boolean))];
+          // Écrite dans la note, « #c++ » y était relue « c », et « ++ » allait dans le titre.
+          if (isMd && tags.some(tag => this.refuseTag(tag))) return;
           const data = {
             title,
             status: document.getElementById('tf-status').value,
             priority: parseInt(document.getElementById('tf-priority').value, 10),
             scheduled_date: document.getElementById('tf-sched').value || null,
             due_date: document.getElementById('tf-due').value || null,
-            tags: [...new Set(document.getElementById('tf-tags').value.split(',')
-              .map(s => s.trim().replace(/^#+/, '').replace(/\s+/g, '-').toLowerCase()).filter(Boolean))]
+            tags
           };
           if (!isMd) {
             Object.assign(data, {
@@ -10247,14 +10348,18 @@ respond @options 204`
         `);
       },
 
+      /** Étiquette qu'une note ne peut pas contenir (« c++ ») : le dit, et retourne true. */
+      refuseTag(tag) {
+        if (Markdown.TAG_ONLY_RE.test(tag)) return false;
+        Utils.toast(`« ${tag} » ne peut pas être une étiquette : lettres, chiffres, « - », « _ » et « / » seulement`, 'error');
+        return true;
+      },
+
       promptAddTag(noteId) {
         this.promptText('Ajouter une étiquette', 'projet/alpha', '', (val) => {
           const tag = val.replace(/^#+/, '').trim().replace(/\s+/g, '-');
           if (!tag) return;
-          if (!Markdown.TAG_ONLY_RE.test(tag)) {
-            Utils.toast(`« ${tag} » ne peut pas être une étiquette : lettres, chiffres, « - », « _ » et « / » seulement`, 'error');
-            return;
-          }
+          if (this.refuseTag(tag)) return;
           this.flushEditor();
           const n = DB.get('SELECT content FROM notes WHERE id = ?', [noteId]);
           if (!n) return;
@@ -10486,7 +10591,12 @@ respond @options 204`
         this.flushEditor();
         // Sauvegarde ordinaire : la saisie enregistrée ici doit aussi partir sur WebDAV.
         await Storage.flushSave();
-        await Backups.create(DB.exportBytes(), 'Manuelle');
+        try {
+          await Backups.create(DB.exportBytes(), 'Manuelle');
+        } catch (err) {
+          Utils.toast(`Sauvegarde impossible : ${Backups.reasonOf(err)}`, 'error');
+          return;
+        }
         Utils.toast('Sauvegarde créée', 'success');
         this.renderBackupList();
       },
@@ -10599,6 +10709,9 @@ respond @options 204`
           document.head.appendChild(link);
         }
         navigator.serviceWorker.register('sw.js').catch(err => console.warn('Service worker non enregistré :', err));
+        navigator.serviceWorker.addEventListener('message', (e) => {
+          if (e.data?.type === 'rappel') Reminders.open(e.data.taskId);
+        });
       },
 
       /** Nom de fichier ou de dossier sûr pour un ZIP / un système de fichiers. */
@@ -10737,6 +10850,8 @@ respond @options 204`
           const dirs = split(path).filter(s => s !== '..');
           const name = dirs.pop();
           if (!name || [...dirs, name].some(s => s.startsWith('.') || s === '__MACOSX')) return;
+          // Export extrait de son .zip avant d'être importé : même résultat qu'avec le .zip.
+          if (/^carnet-markdown-\d{4}-\d{2}-\d{2}/.test(dirs[0] || '')) dirs.shift();
           if (isMd(name)) {
             mdFiles.push({ path, dirs, name, text: Utils.decodeText(await read()).replace(/\r\n?/g, '\n') });
           } else if (imgMime(name)) {
@@ -10806,7 +10921,7 @@ respond @options 204`
           })
           .replace(/!\[\[([^\]\n]+)\]\]/g, (whole, ref) => {
             const name = ref.split('|')[0].trim();
-            const im = imgMime(name.replace(/#.*$/, '')) ? findImage(name, dirs) : null;
+            const im = imgMime(name) || imgMime(name.replace(/#.*$/, '')) ? findImage(name, dirs) : null;
             return (im && use(im, name.replace(/[[\]]/g, ''))) || whole;
           }));
 
@@ -10815,8 +10930,8 @@ respond @options 204`
         for (const im of [...images.values()].flat().filter(x => x.used)) {
           try {
             // L'export fait précéder le nom d'un identifiant : les noms s'allongeaient à
-            // chaque aller-retour.
-            const name = im.dirs[im.dirs.length - 1] === '_attachments' ? im.name.replace(/^[0-9a-f]{8}-(?=.)/, '') : im.name;
+            // chaque aller-retour. Une date (« 20260115-photo.png ») n'en est pas un.
+            const name = im.dirs[im.dirs.length - 1] === '_attachments' ? im.name.replace(/^(?!\d{8}-)[0-9a-f]{8}-(?=.)/, '') : im.name;
             im.id = DB.addAttachment(name, imgMime(im.name), await im.read());
             added++;
           } catch (err) {
@@ -10848,14 +10963,12 @@ respond @options 204`
 
         mdFiles.forEach((n, i) => {
           try {
-            // Archives d'un export : à la racine du .zip, ou d'un dossier où il a été extrait.
-            const at = n.dirs.slice(0, 2).indexOf('_Archives');
-            const dirs = n.dirs.filter((_, k) => k !== at);
+            const archived = n.dirs[0] === '_Archives'; // voir exportMarkdownZip
             const title = n.name.replace(/\.(md|markdown|txt)$/i, '').trim() || 'Sans titre';
             const content = convertImages(n.text, n.dirs, (im, alt, caption) =>
               im.id && `![${alt}](att:${im.id}${caption ? ` "${caption.slice(1, -1).replace(/"/g, '”')}"` : ''})`);
-            const id = DB.createNote({ title, content, folder_id: ensureFolder(dirs) });
-            if (at >= 0) DB.setNoteArchived(id, true);
+            const id = DB.createNote({ title, content, folder_id: ensureFolder(archived ? n.dirs.slice(1) : n.dirs) });
+            if (archived) DB.setNoteArchived(id, true);
             imported++;
             if (i % 25 === 0) say(`Import : ${i + 1} / ${mdFiles.length}…`);
           } catch (err) {
