@@ -788,8 +788,10 @@
       saves: 0,             // sauvegardes demandées par cet onglet…
       saved: 0,             // … et rang de la dernière réussie
       joining: null,        // reprise en cours de la version d'un autre onglet
+      heard: null,          // dernière sauvegarde annoncée par le message d'un autre onglet
       unwritten: null,      // sauvegarde annoncée mais jamais écrite (espace insuffisant…)
       closing: false,       // page en cours de fermeture : écrire sans rien attendre
+      reading: new Set(),   // transactions qui attendent une lecture : de quoi les abandonner
       unreadable: null,     // base non lue au démarrage : ne rien écrire par-dessus
 
       openIDB() {
@@ -820,9 +822,13 @@
         return await new Promise((resolve, reject) => {
           const tx = idb.transaction(this.STORE_NAME, 'readonly');
           const reqs = keys.map(key => tx.objectStore(this.STORE_NAME).get(key));
-          tx.oncomplete = () => resolve(reqs.map(req => req.result || null));
+          // Pas de commit() ici : Chromium annonce alors la fin d'une lecture de plus de 1 Mo
+          // avant d'en avoir livré le résultat.
+          const drop = () => tx.abort();
+          this.reading.add(drop);
+          tx.oncomplete = () => { this.reading.delete(drop); resolve(reqs.map(req => req.result || null)); };
           tx.onerror = () => reject(tx.error);
-          tx.onabort = () => reject(tx.error || new Error('Transaction IndexedDB annulée'));
+          tx.onabort = () => { this.reading.delete(drop); reject(tx.error || new Error('Transaction IndexedDB annulée')); };
         });
       },
 
@@ -852,6 +858,42 @@
           tx.onabort = () => reject(tx.error || new Error('Transaction IndexedDB annulée'));
           // Rien d'autre à y ajouter : valider sans attendre, l'onglet peut se fermer.
           if (typeof tx.commit === 'function') tx.commit();
+          // Page qui se ferme : Chromium abandonne l'écriture si elle disparaît avant qu'il l'ait
+          // transmise (jusqu'à 10 ms pour 300 Ko, 40 ms pour 30 Mo). Retenir la page un instant.
+          if (this.closing) {
+            const size = entries.reduce((sum, [, value]) => sum + (value?.byteLength || 0), 0);
+            const end = performance.now() + Math.min(40 + size / 250000, 500);
+            while (performance.now() < end);
+          }
+        });
+      },
+
+      /**
+       * Lit l'état rangé avec la base puis, dans la même transaction, écrit ce que change(état)
+       * retourne ([[clé, valeur], …]). Retourne false si c'est null : rien n'est écrit.
+       */
+      async updateItems(change) {
+        const idb = await this.openIDB();
+        return await new Promise((resolve, reject) => {
+          const tx = idb.transaction(this.STORE_NAME, 'readwrite');
+          const store = tx.objectStore(this.STORE_NAME);
+          let entries = null;
+          let dropped = false;
+          const drop = () => { dropped = true; tx.abort(); };
+          this.reading.add(drop);
+          store.get(this.BASE_KEY).onsuccess = (e) => {
+            this.reading.delete(drop);
+            entries = change(e.target.result);
+            (entries || []).forEach(([key, value]) => store.put(value, key));
+            if (typeof tx.commit === 'function') tx.commit();
+          };
+          tx.oncomplete = () => resolve(Boolean(entries));
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => {
+            this.reading.delete(drop);
+            if (dropped) resolve(true); // remplacée par la dernière écriture de la page (putMain)
+            else reject(tx.error || new Error('Transaction IndexedDB annulée'));
+          };
         });
       },
 
@@ -865,6 +907,7 @@
           // Transaction annulée sans erreur de requête (quota, fermeture de la
           // connexion) : la promesse restait sinon en suspens pour toujours.
           tx.onabort = () => reject(tx.error || new Error('Transaction IndexedDB annulée'));
+          if (typeof tx.commit === 'function') tx.commit();
         });
       },
 
@@ -875,20 +918,10 @@
        */
       async patchBase(token, patch) {
         if (!token || this.unreadable) return;
-        const idb = await this.openIDB();
-        return await new Promise((resolve, reject) => {
-          const tx = idb.transaction(this.STORE_NAME, 'readwrite');
-          const store = tx.objectStore(this.STORE_NAME);
-          const req = store.get(this.BASE_KEY);
-          req.onsuccess = () => {
-            const stored = req.result;
-            if (!stored) return;
-            const later = this.parseToken(stored.token)[0] === this.TAB && this.includes(stored, token);
-            if (later || stored.token === token) store.put({ ...stored, ...patch }, this.BASE_KEY);
-          };
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => reject(tx.error);
-          tx.onabort = () => reject(tx.error || new Error('Transaction IndexedDB annulée'));
+        await this.updateItems((stored) => {
+          if (!stored) return null;
+          const later = this.parseToken(stored.token)[0] === this.TAB && this.includes(stored, token);
+          return later || stored.token === token ? [[this.BASE_KEY, { ...stored, ...patch }]] : null;
         });
       },
 
@@ -945,8 +978,9 @@
 
       /** La base ouverte a-t-elle intégré la dernière sauvegarde annoncée, tous onglets confondus ? */
       upToDate() {
-        const latest = this.latestToken();
-        return this.knows(latest) || latest === this.unwritten;
+        // Un onglet qui se ferme peut s'annoncer juste avant une sauvegarde qu'il écrase :
+        // le message reçu de lui le dit, localStorage non.
+        return [this.latestToken(), this.heard].every(token => this.knows(token) || token === this.unwritten);
       },
 
       /** Retient les sauvegardes qu'intègre une version reprise dans la base ouverte. */
@@ -964,7 +998,8 @@
        * Écrit la base et ce qu'elle a intégré. Retourne false, sans rien écrire, si un autre
        * onglet en a enregistré une version qu'elle n'intègre pas. C'est vérifié dans la même
        * transaction : deux onglets qui enregistraient au même instant, avant d'avoir vu
-       * l'annonce de l'autre, s'écrasaient.
+       * l'annonce de l'autre, s'écrasaient. Une page qui se ferme n'a pas le temps d'attendre
+       * cette lecture : elle écrit, et l'onglet dont elle écrase la version réunit les deux.
        */
       async putMain(bytes, stamps, token) {
         if (this.unreadable) throw new Error('base de ce navigateur non lue, laissée intacte');
@@ -973,36 +1008,26 @@
         this.known[tab] = rank;
         const known = Object.fromEntries(Object.entries(this.known).slice(-this.KNOWN_MAX));
         const record = { ...(Primary.base || Primary.keptBase || {}), dav: WebDAV.baseline(), known, token };
-        // Onglet caché ou qui se ferme : il n'aurait peut-être pas le temps d'attendre la lecture.
-        const blind = this.closing || document.visibilityState === 'hidden';
-        // Dès le début de l'écriture : les autres onglets la liront après elle.
+        const entries = [[this.KEY, bytes], [this.BASE_KEY, record]];
+        // Annoncée dès le début de l'écriture : les autres onglets la lisent après elle.
         const announce = () => {
           try { localStorage.setItem(this.LATEST_KEY, token); } catch {}
-          Primary.tellTabs({ type: 'cached' });
+          Primary.tellTabs({ type: 'cached', token });
         };
-        const idb = await this.openIDB();
-        const joined = await new Promise((resolve, reject) => {
-          const tx = idb.transaction(this.STORE_NAME, 'readwrite');
-          const store = tx.objectStore(this.STORE_NAME);
-          let all = true;
-          const write = () => {
+        if (this.closing) {
+          // Les lectures en cours n'aboutiront plus, et retiendraient cette écriture.
+          this.reading.forEach(drop => { try { drop(); } catch { /* déjà terminée */ } });
+          this.reading.clear();
+          announce();
+          await this.putItems(entries);
+        } else {
+          const written = await this.updateItems((stored) => {
+            if (stored?.token && !this.includes(record, stored.token)) return null;
             announce();
-            store.put(bytes, this.KEY);
-            store.put(record, this.BASE_KEY);
-            if (typeof tx.commit === 'function') tx.commit();
-          };
-          store.get(this.BASE_KEY).onsuccess = (e) => {
-            const stored = e.target.result;
-            all = !stored?.token || this.includes(record, stored.token);
-            if (all && !blind) write();
-          };
-          if (blind) write();
-          tx.oncomplete = () => resolve(all);
-          tx.onerror = () => reject(tx.error);
-          tx.onabort = () => reject(tx.error || new Error('Transaction IndexedDB annulée'));
-        });
-        if (!joined && !blind) return false;
-        if (!joined) announce(); // l'onglet dont la version est écrasée ici le voit, et réunit les deux
+            return entries;
+          });
+          if (!written) return false;
+        }
         this.saved = Math.max(this.saved, rank);
         this.rememberVersion(token, stamps);
         return true;
@@ -1010,12 +1035,13 @@
 
       /** Version enregistrée par un autre onglet et pas encore intégrée ici ({ bytes, record }), ou null. */
       async readUnseen() {
-        const latest = this.latestToken();
+        const latest = this.latestToken(), heard = this.heard;
         const [record] = await this.readItems([this.BASE_KEY]);
         if (this.knows(record?.token)) {
           // Annoncée au début de son écriture, qui passe avant cette lecture : elle a échoué. La
           // compter parmi les versions intégrées faisait perdre ses modifications à l'autre onglet.
           this.unwritten = latest;
+          if (this.heard === heard) this.heard = null;
           return null;
         }
         const main = await this.loadMain();
@@ -1211,7 +1237,14 @@
 
       /** Exécute immédiatement une sauvegarde différée en attente. */
       async flushSave({ skipAutoPush = false } = {}) {
-        if (!this.saveTimer) return;
+        if (!this.saveTimer) {
+          // Page qui se ferme pendant un enregistrement : il serait abandonné, dans l'attente
+          // d'une lecture (putMain, joinTab). Le refaire sans rien attendre.
+          if (!this.closing || !DB.instance || !(this.joining || this.saved !== this.saves)) return;
+          this.lastToken = `${this.TAB}.${++this.saves}`;
+          await this.putMain(DB.exportBytes(), DB.stamps(), this.lastToken).catch(() => {});
+          return;
+        }
         this.cancelScheduledSave();
         if (DB.instance) {
           await this.saveBuffer(DB.exportBytes(), { skipAutoPush });
@@ -1498,7 +1531,7 @@
             this.channel.onmessage = (e) => {
               const msg = e.data || {};
               if (msg.type === 'written' && msg.id === this.identity()) this.requestCheck();
-              else if (msg.type === 'cached') Storage.checkTabs();
+              else if (msg.type === 'cached') { Storage.heard = msg.token; Storage.checkTabs(); }
               else if (msg.type === 'synced') WebDAV.noteSynced(msg);
             };
           } catch {}
@@ -4771,30 +4804,33 @@
           winningTasks.filter(x => !x.task.parent_task_id).forEach(insertManualTask);
           winningTasks.filter(x => x.task.parent_task_id && validTaskIds.has(x.task.parent_task_id)).forEach(insertManualTask);
 
-          // 5. Fusion des révisions (15 dernières max par note)
+          // 5. Fusion des révisions, celles rangées dans la corbeille comprises : les 15
+          // dernières de chaque note, vivante ou supprimée (étape 5 ter).
           const revByNote = new Map();
           const addRev = (noteId, content, savedAt) => {
-            if (!validNoteIds.has(noteId) || !savedAt) return;
+            if (!savedAt) return;
             if (!revByNote.has(noteId)) revByNote.set(noteId, new Map());
-            revByNote.get(noteId).set(`${savedAt}|${(content || '').length}`, { note_id: noteId, content: content || '', saved_at: savedAt });
+            revByNote.get(noteId).set(`${savedAt}|${(content || '').length}`, { content: content || '', saved_at: savedAt });
+          };
+          const lastRevs = (noteId) => [...(revByNote.get(noteId) || new Map()).values()]
+            .sort((a, b) => a.saved_at.localeCompare(b.saved_at)).slice(-15);
+          const parseExtra = (t) => {
+            try { return JSON.parse(t.extra || '{}') || {}; } catch { return {}; }
           };
           [loc, rem].forEach(db => {
             this.allOn(db, 'SELECT note_id, content, saved_at FROM revisions').forEach(r => addRev(r.note_id, r.content, r.saved_at));
-            // Note supprimée ici puis modifiée là-bas : elle survit, sans son entrée dans la
-            // corbeille (étape 5 ter). Le texte écrit avant la suppression était perdu.
             this.allOn(db, 'SELECT id, content, updated_at, extra FROM notes_trash').forEach(t => {
-              let extra = {};
-              try { extra = JSON.parse(t.extra || '{}') || {}; } catch {}
-              (Array.isArray(extra.revisions) ? extra.revisions : []).forEach(r => r && addRev(t.id, r.content, r.saved_at));
-              addRev(t.id, t.content, t.updated_at);
+              const { revisions } = parseExtra(t);
+              (Array.isArray(revisions) ? revisions : []).forEach(r => r && addRev(t.id, r.content, r.saved_at));
+              // Note supprimée ici puis modifiée là-bas : elle survit, sans son entrée dans la
+              // corbeille. Le texte écrit avant la suppression était perdu.
+              const alive = validNoteIds.has(t.id) && (locNotes.get(t.id) || remNotes.get(t.id));
+              if (alive && alive.content !== t.content) addRev(t.id, t.content, t.updated_at);
             });
           });
-          revByNote.forEach(map => {
-            const list = [...map.values()].sort((a, b) => a.saved_at.localeCompare(b.saved_at)).slice(-15);
-            list.forEach(r => {
-              this.runOn(merged, 'INSERT INTO revisions (note_id, content, saved_at) VALUES (?, ?, ?)', [r.note_id, r.content, r.saved_at]);
-            });
-          });
+          validNoteIds.forEach(id => lastRevs(id).forEach(r => {
+            this.runOn(merged, 'INSERT INTO revisions (note_id, content, saved_at) VALUES (?, ?, ?)', [id, r.content, r.saved_at]);
+          }));
 
           // 5 bis. Pièces jointes (immuables : union par identifiant) et recherches
           // enregistrées (dernière écriture gagnante), suppressions respectées.
@@ -4841,18 +4877,13 @@
             // passent dans ses révisions.
             const texts = [...trashTexts.get(entry.id), locNotes.get(entry.id), remNotes.get(entry.id)].filter(Boolean);
             const last = texts.reduce((a, b) => pick('notes', a, b));
-            const others = texts.filter(v => v.content !== last.content);
-            let t = { ...entry, title: last.title, slug: last.slug, content: last.content, frontmatter: last.frontmatter, updated_at: last.updated_at };
-            if (others.length) {
-              let extra = {};
-              try { extra = JSON.parse(entry.extra || '{}') || {}; } catch { extra = {}; }
-              const revisions = (Array.isArray(extra.revisions) ? extra.revisions : []).filter(r => r && r.saved_at);
-              others.forEach(v => {
-                if (!revisions.some(r => r.content === v.content)) revisions.push({ content: v.content || '', saved_at: v.updated_at });
-              });
-              revisions.sort((a, b) => a.saved_at.localeCompare(b.saved_at));
-              t = { ...t, extra: JSON.stringify({ ...extra, revisions }) };
-            }
+            texts.filter(v => v.content !== last.content).forEach(v => {
+              if (!lastRevs(entry.id).some(r => r.content === v.content)) addRev(entry.id, v.content, v.updated_at);
+            });
+            const t = {
+              ...entry, title: last.title, slug: last.slug, content: last.content, frontmatter: last.frontmatter, updated_at: last.updated_at,
+              extra: JSON.stringify({ ...parseExtra(entry), revisions: lastRevs(entry.id) })
+            };
             this.runOn(merged, `
               INSERT INTO notes_trash (id, folder_id, title, slug, content, frontmatter, pinned, archived, created_at, updated_at, deleted_at, extra)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -6908,8 +6939,9 @@
         window.addEventListener('pageshow', () => { Storage.closing = false; });
         document.addEventListener('visibilitychange', () => {
           if (document.visibilityState === 'hidden') {
-            flushAll();
+            if (!Storage.closing) flushAll(); // sinon déjà fait par pagehide, qui vient avant
           } else {
+            Storage.closing = false;
             Primary.requestCheck();
             Storage.checkTabs();
           }
