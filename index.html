@@ -788,6 +788,8 @@
       saves: 0,             // sauvegardes demandées par cet onglet…
       saved: 0,             // … et rang de la dernière réussie
       joining: null,        // reprise en cours de la version d'un autre onglet
+      unwritten: null,      // sauvegarde annoncée mais jamais écrite (espace insuffisant…)
+      closing: false,       // page en cours de fermeture : écrire sans rien attendre
       unreadable: null,     // base non lue au démarrage : ne rien écrire par-dessus
 
       openIDB() {
@@ -941,6 +943,12 @@
         try { return localStorage.getItem(this.LATEST_KEY); } catch { return null; }
       },
 
+      /** La base ouverte a-t-elle intégré la dernière sauvegarde annoncée, tous onglets confondus ? */
+      upToDate() {
+        const latest = this.latestToken();
+        return this.knows(latest) || latest === this.unwritten;
+      },
+
       /** Retient les sauvegardes qu'intègre une version reprise dans la base ouverte. */
       adopt({ known = {}, token = null }) {
         const seen = token ? [...Object.entries(known), this.parseToken(token)] : Object.entries(known);
@@ -952,35 +960,73 @@
         this.versions = [...this.versions, { token, stamps }].slice(-10);
       },
 
-      /** Écrit la base et ce qu'elle a intégré. */
+      /**
+       * Écrit la base et ce qu'elle a intégré. Retourne false, sans rien écrire, si un autre
+       * onglet en a enregistré une version qu'elle n'intègre pas. C'est vérifié dans la même
+       * transaction : deux onglets qui enregistraient au même instant, avant d'avoir vu
+       * l'annonce de l'autre, s'écrasaient.
+       */
       async putMain(bytes, stamps, token) {
         if (this.unreadable) throw new Error('base de ce navigateur non lue, laissée intacte');
         const [tab, rank] = this.parseToken(token);
         delete this.known[tab]; // remis en fin de liste : les onglets les plus anciens en sortent
         this.known[tab] = rank;
         const known = Object.fromEntries(Object.entries(this.known).slice(-this.KNOWN_MAX));
-        const put = this.putItems([
-          [this.KEY, bytes],
-          [this.BASE_KEY, { ...(Primary.base || Primary.keptBase || {}), dav: WebDAV.baseline(), known, token }]
-        ]);
-        try { localStorage.setItem(this.LATEST_KEY, token); } catch {}
-        await put;
+        const record = { ...(Primary.base || Primary.keptBase || {}), dav: WebDAV.baseline(), known, token };
+        // Onglet caché ou qui se ferme : il n'aurait peut-être pas le temps d'attendre la lecture.
+        const blind = this.closing || document.visibilityState === 'hidden';
+        // Dès le début de l'écriture : les autres onglets la liront après elle.
+        const announce = () => {
+          try { localStorage.setItem(this.LATEST_KEY, token); } catch {}
+          Primary.tellTabs({ type: 'cached' });
+        };
+        const idb = await this.openIDB();
+        const joined = await new Promise((resolve, reject) => {
+          const tx = idb.transaction(this.STORE_NAME, 'readwrite');
+          const store = tx.objectStore(this.STORE_NAME);
+          let all = true;
+          const write = () => {
+            announce();
+            store.put(bytes, this.KEY);
+            store.put(record, this.BASE_KEY);
+            if (typeof tx.commit === 'function') tx.commit();
+          };
+          store.get(this.BASE_KEY).onsuccess = (e) => {
+            const stored = e.target.result;
+            all = !stored?.token || this.includes(record, stored.token);
+            if (all && !blind) write();
+          };
+          if (blind) write();
+          tx.oncomplete = () => resolve(all);
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('Transaction IndexedDB annulée'));
+        });
+        if (!joined && !blind) return false;
+        if (!joined) announce(); // l'onglet dont la version est écrasée ici le voit, et réunit les deux
         this.saved = Math.max(this.saved, rank);
         this.rememberVersion(token, stamps);
-        Primary.tellTabs({ type: 'cached' });
+        return true;
       },
 
       /** Version enregistrée par un autre onglet et pas encore intégrée ici ({ bytes, record }), ou null. */
       async readUnseen() {
         const latest = this.latestToken();
-        if (this.knows(latest)) return null;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          if (attempt) await new Promise(r => setTimeout(r, 200)); // annoncée, pas encore écrite
-          const main = await this.loadMain();
-          if (!this.knows(main.record?.token)) return main.bytes && DB.inspectBytes(main.bytes).ok ? main : null;
+        const [record] = await this.readItems([this.BASE_KEY]);
+        if (this.knows(record?.token)) {
+          // Annoncée au début de son écriture, qui passe avant cette lecture : elle a échoué. La
+          // compter parmi les versions intégrées faisait perdre ses modifications à l'autre onglet.
+          this.unwritten = latest;
+          return null;
         }
-        this.adopt({ token: latest }); // jamais écrite (espace insuffisant…) : ne plus l'attendre
+        const main = await this.loadMain();
+        if (main.bytes && DB.inspectBytes(main.bytes).ok) return main;
+        this.adopt(main.record);
         return null;
+      },
+
+      /** Reprise en cours de la version d'un autre onglet, ou nouvelle reprise. */
+      join() {
+        return this.joining || (this.joining = this.joinTab());
       },
 
       /**
@@ -1009,7 +1055,7 @@
           }
         }
         this.lastToken = `${this.TAB}.${++this.saves}`;
-        await this.putMain(DB.exportBytes(), DB.stamps(), this.lastToken);
+        if (!await this.putMain(DB.exportBytes(), DB.stamps(), this.lastToken)) await this.join();
       },
 
       /** Fusionne la base ouverte avec celle d'un autre onglet, et enregistre le résultat. */
@@ -1031,7 +1077,7 @@
       /** Reprend dans la base ouverte ce qu'un autre onglet a enregistré depuis. */
       async catchUp() {
         if (this.joining) await this.joining.catch(() => {});
-        if (!DB.instance || this.unreadable || this.knows(this.latestToken())) return;
+        if (!DB.instance || this.unreadable || this.upToDate()) return;
         App.flushEditor();
         if (this.saveTimer || this.saved !== this.saves) {
           // Des modifications attendent aussi ici : leur sauvegarde fusionnera les deux.
@@ -1116,11 +1162,12 @@
         const stamps = DB.stamps();
         let token = null;
         let put;
-        if (!this.unreadable && (this.joining || !this.knows(this.latestToken()))) {
-          put = this.joining || (this.joining = this.joinTab());
+        // Page qui se ferme : plus le temps de réunir les deux, l'autre onglet s'en chargera.
+        if (!this.unreadable && !this.closing && (this.joining || !this.upToDate())) {
+          put = this.join();
         } else {
           token = this.lastToken = `${this.TAB}.${++this.saves}`;
-          put = this.putMain(uint8Array, stamps, token);
+          put = this.putMain(uint8Array, stamps, token).then(done => done || this.join());
         }
         this.lastPut = put.catch(() => {});
         // Mise en file avant toute attente : les écritures du fichier suivent
@@ -4726,16 +4773,22 @@
 
           // 5. Fusion des révisions (15 dernières max par note)
           const revByNote = new Map();
-          const ingestRevs = (db) => {
-            this.allOn(db, 'SELECT note_id, content, saved_at FROM revisions').forEach(r => {
-              if (!validNoteIds.has(r.note_id)) return;
-              if (!revByNote.has(r.note_id)) revByNote.set(r.note_id, new Map());
-              const key = `${r.saved_at}|${(r.content || '').length}`;
-              revByNote.get(r.note_id).set(key, r);
-            });
+          const addRev = (noteId, content, savedAt) => {
+            if (!validNoteIds.has(noteId) || !savedAt) return;
+            if (!revByNote.has(noteId)) revByNote.set(noteId, new Map());
+            revByNote.get(noteId).set(`${savedAt}|${(content || '').length}`, { note_id: noteId, content: content || '', saved_at: savedAt });
           };
-          ingestRevs(loc);
-          ingestRevs(rem);
+          [loc, rem].forEach(db => {
+            this.allOn(db, 'SELECT note_id, content, saved_at FROM revisions').forEach(r => addRev(r.note_id, r.content, r.saved_at));
+            // Note supprimée ici puis modifiée là-bas : elle survit, sans son entrée dans la
+            // corbeille (étape 5 ter). Le texte écrit avant la suppression était perdu.
+            this.allOn(db, 'SELECT id, content, updated_at, extra FROM notes_trash').forEach(t => {
+              let extra = {};
+              try { extra = JSON.parse(t.extra || '{}') || {}; } catch {}
+              (Array.isArray(extra.revisions) ? extra.revisions : []).forEach(r => r && addRev(t.id, r.content, r.saved_at));
+              addRev(t.id, t.content, t.updated_at);
+            });
+          });
           revByNote.forEach(map => {
             const list = [...map.values()].sort((a, b) => a.saved_at.localeCompare(b.saved_at)).slice(-15);
             list.forEach(r => {
@@ -6851,7 +6904,8 @@
           Storage.flushSave();
           if (renamed) this.refreshNoteView();
         };
-        window.addEventListener('pagehide', flushAll);
+        window.addEventListener('pagehide', () => { Storage.closing = true; flushAll(); });
+        window.addEventListener('pageshow', () => { Storage.closing = false; });
         document.addEventListener('visibilitychange', () => {
           if (document.visibilityState === 'hidden') {
             flushAll();
