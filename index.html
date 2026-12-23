@@ -827,7 +827,6 @@
           const drop = () => tx.abort();
           this.reading.add(drop);
           tx.oncomplete = () => { this.reading.delete(drop); resolve(reqs.map(req => req.result || null)); };
-          tx.onerror = () => reject(tx.error);
           tx.onabort = () => { this.reading.delete(drop); reject(tx.error || new Error('Transaction IndexedDB annulée')); };
         });
       },
@@ -888,7 +887,6 @@
             if (typeof tx.commit === 'function') tx.commit();
           };
           tx.oncomplete = () => resolve(Boolean(entries));
-          tx.onerror = () => reject(tx.error);
           tx.onabort = () => {
             this.reading.delete(drop);
             if (dropped) resolve(true); // remplacée par la dernière écriture de la page (putMain)
@@ -1103,13 +1101,13 @@
       /** Reprend dans la base ouverte ce qu'un autre onglet a enregistré depuis. */
       async catchUp() {
         if (this.joining) await this.joining.catch(() => {});
+        await this.lastPut;
         if (!DB.instance || this.unreadable || this.upToDate()) return;
         App.flushEditor();
-        if (this.saveTimer || this.saved !== this.saves) {
+        if (this.saveTimer) {
           // Des modifications attendent aussi ici : leur sauvegarde fusionnera les deux.
-          const keepPristine = !this.saveTimer;
           this.cancelScheduledSave();
-          await this.saveBuffer(DB.exportBytes(), { keepPristine });
+          await this.saveBuffer(DB.exportBytes());
           return;
         }
         const counter = this.changeCounter;
@@ -1118,7 +1116,8 @@
         if (!main || this.changeCounter !== counter || this.knows(main.record.token)) return;
         const { bytes, record } = main;
         const mine = this.versions[this.versions.length - 1];
-        if (!mine || !this.includes(record, mine.token)) {
+        // L'autre version n'intègre pas la nôtre, ou notre dernière sauvegarde a été refusée.
+        if (!mine || !this.includes(record, mine.token) || this.saved !== this.saves) {
           await this.mergeTab(main);
           return;
         }
