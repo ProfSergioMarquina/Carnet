@@ -1140,7 +1140,9 @@
         }
         this.adopt(record);
         Primary.adoptBase(record);
-        WebDAV.adoptBaseline(record.dav, { exact: true });
+        // Elle contient notre dernière version, donc aussi notre dernière synchro, peut-être plus
+        // récente que la sienne. Aucune des deux si c'est une autre base (import…).
+        WebDAV.adoptBaseline(record.dav, { exact: !record.dav });
         DB.loadFromUint8(bytes, { save: false });
         this.lastToken = record.token;
         const stamps = DB.stamps();
@@ -5070,7 +5072,11 @@
       noteSynced({ token, dav }) {
         if (this.syncing || !Storage.knows(token)) return;
         this.adoptBaseline(dav);
-        if (Storage.currentToken() === token && this.status === 'dirty') this.status = 'synced';
+        // La base rangée peut être la nôtre, plus récente : rouverte, elle croirait le fichier
+        // distant modifié. Une sauvegarde en attente emportera cet état elle-même.
+        const saved = Storage.currentToken();
+        Storage.patchBase(saved, { dav: this.baseline() }).catch(() => {});
+        if (saved === token && this.status === 'dirty') this.status = 'synced';
         this.updateUI();
       },
 
