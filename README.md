@@ -594,6 +594,10 @@ Fichiers ajoutés : `serveur.py`, `lancer-carnet.bat` et
 - `serveur.py` relancé avec `--fichier` sur un autre fichier, import ou
   restauration pendant un envoi : la base ouverte écrasait le fichier WebDAV,
   qui en contenait une autre. La synchro demande quoi faire.
+- WebDAV avec deux onglets ouverts : un envoi préparé avant de reprendre la
+  version de l'autre onglet pouvait l'effacer du fichier distant, et
+  « Fusionner » un conflit déjà résolu dans l'autre onglet remettait l'ancien
+  texte à la place du nouveau. La synchro est refaite avec la version à jour.
 - Un fichier choisi pendant une écriture vers le précédent ne recevait pas la
   base, et le message d'une écriture refusée par `serveur.py` disparaissait
   aussitôt.

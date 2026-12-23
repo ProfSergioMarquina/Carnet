@@ -1388,9 +1388,12 @@
       },
 
       /** Dates de la version du fichier qu'ont intégrée la base ouverte et celle d'un autre onglet : la plus ancienne des deux. */
-      commonStamps({ id, syncedAt, stamps }) {
+      commonStamps({ id, hash, syncedAt, stamps }) {
         const mine = this.base || this.keptBase;
         if (!mine || !id || mine.id !== id) return null;
+        // Sans verrou (voir exclusive), les échanges de deux onglets se chevauchent : leur heure
+        // ne dit plus quelle version est l'ancienne, et l'ancien texte l'emportait sur le nouveau.
+        if (hash !== mine.hash && !navigator.locks) return null;
         return (syncedAt || '') < (mine.syncedAt || '') ? stamps : mine.stamps;
       },
 
@@ -1683,6 +1686,9 @@
             if (this.kind === 'server') await this.ensureServerInfo();
             const hash = await WebDAV.sha256Hex(job.bytes);
             if (!this.kind) return;
+            // Réunie entre-temps avec la version d'un autre onglet, qui a pu intégrer un fichier
+            // plus récent : job l'écraserait. La base fusionnée est déjà en attente.
+            if (this.pending) continue;
             if (hash === this.base.hash) {
               this.markSaved();
               continue;
@@ -1741,6 +1747,12 @@
           this.base = { ...this.base, tag: remote.tag };
           this.writeMarker();
           return 'same';
+        }
+        if (this.base.hash !== remote.since) {
+          // Version d'un autre onglet reprise pendant la lecture : elle contient peut-être une
+          // version plus récente du fichier que celle-ci, dont l'ancien texte l'emporterait.
+          this.wantCheck = true;
+          return 'retry';
         }
         const remoteState = { hash: remoteHash, tag: remote.tag, stamps: check.stamps };
         if (snap.hash === remoteHash) {
@@ -1901,17 +1913,18 @@
         return { exists: st.exists, tag: st.tag };
       },
 
-      /** { exists, tag, bytes } */
+      /** { exists, tag, bytes, since } ; since : dernière version intégrée quand la lecture a commencé. */
       async readRemote() {
+        const since = this.base?.hash;
         if (this.kind === 'server') {
           const res = await this.serverFetch('GET');
           if (res.status === 404) return { exists: false, tag: null };
           if (!res.ok) throw await this.serverError(res);
-          return { exists: true, tag: res.headers.get('ETag'), bytes: new Uint8Array(await res.arrayBuffer()) };
+          return { exists: true, tag: res.headers.get('ETag'), bytes: new Uint8Array(await res.arrayBuffer()), since };
         }
         const st = await this.fileStat();
         if (!st.exists) return { exists: false, tag: st.tag };
-        return { exists: true, tag: st.tag, bytes: new Uint8Array(await st.file.arrayBuffer()) };
+        return { exists: true, tag: st.tag, bytes: new Uint8Array(await st.file.arrayBuffer()), since };
       },
 
       /** Écrit si le fichier n'a pas changé depuis le dernier échange ; sinon { conflict }. */
@@ -1927,10 +1940,11 @@
         }
         // Un autre onglet a écrit (la date du fichier, à la seconde près sur
         // certains disques, ne suffit pas à le voir) : relire avant d'écrire.
+        const { id, hash, tag } = this.base;
         const marker = this.readMarker();
-        if (marker && marker.id === this.base.id && marker.hash !== this.base.hash) return { conflict: true, reread: true };
+        if (marker && marker.id === id && marker.hash !== hash) return { conflict: true, reread: true };
         const st = await this.fileStat();
-        if (st.tag !== this.base.tag) return { conflict: true };
+        if (st.tag !== tag) return { conflict: true };
         const writable = await this.handle.createWritable();
         try {
           await writable.write(bytes);
@@ -5075,10 +5089,10 @@
         this.updateUI();
       },
 
-      /** Version locale à échanger, son empreinte et ses dates, et le jeton de sa sauvegarde. */
+      /** Version locale à échanger : son empreinte, ses dates, le jeton de sa sauvegarde et l'état de sa dernière synchro. */
       async snapshot() {
         this.counter = Storage.changeCounter;
-        const local = { bytes: DB.exportBytes(), stamps: DB.stamps(), token: Storage.currentToken(), epoch: this.epoch };
+        const local = { bytes: DB.exportBytes(), stamps: DB.stamps(), token: Storage.currentToken(), epoch: this.epoch, synced: this.meta };
         local.hash = await this.sha256Hex(local.bytes);
         return local;
       },
@@ -5548,7 +5562,10 @@
           const local = await this.snapshot();
           const localBytes = local.bytes;
           const localHash = local.hash;
-          const localChanged = !this.meta.lastSyncedHash || localHash !== this.meta.lastSyncedHash;
+          // Pas this.meta : la version d'un autre onglet, reprise pendant l'échange, apporte sa
+          // propre dernière synchro. L'envoi, qui ne la contient pas, l'écrasait sans refus.
+          const last = local.synced;
+          const localChanged = !last.lastSyncedHash || localHash !== last.lastSyncedHash;
           // Base vierge jamais modifiée : on ne la pousse jamais par-dessus un fichier distant existant.
           const pristine = Storage.isPristine();
 
@@ -5590,10 +5607,10 @@
           let remoteChanged = true;
           let prefetchedRemote = null;
 
-          if (head.etag && this.meta.lastSyncedEtag) {
-            remoteChanged = head.etag !== this.meta.lastSyncedEtag;
-          } else if (head.lastModified && this.meta.lastSyncedLastModified && !head.etag) {
-            remoteChanged = head.lastModified !== this.meta.lastSyncedLastModified;
+          if (head.etag && last.lastSyncedEtag) {
+            remoteChanged = head.etag !== last.lastSyncedEtag;
+          } else if (head.lastModified && last.lastSyncedLastModified && !head.etag) {
+            remoteChanged = head.lastModified !== last.lastSyncedLastModified;
           } else {
             // Pas d'ETag connu (1re synchro ou ETag masqué par CORS) -> téléchargement + comparaison SHA-256
             prefetchedRemote = await this.downloadRemote(this.config);
@@ -5608,14 +5625,14 @@
                 if (!silent) Utils.toast('Déjà synchronisé', 'info');
                 return;
               }
-              remoteChanged = !this.meta.lastSyncedHash || remHash !== this.meta.lastSyncedHash;
+              remoteChanged = !last.lastSyncedHash || remHash !== last.lastSyncedHash;
             }
           }
 
           // Cas B1 : Aucun changement local ni distant
           if (!localChanged && !remoteChanged) {
             // Dernière synchro faite par une version antérieure : dates à compléter.
-            if (!this.stamps) this.agree({ etag: head.etag || this.meta.lastSyncedEtag, lastModified: head.lastModified || this.meta.lastSyncedLastModified }, local);
+            if (!this.stamps) this.agree({ etag: head.etag || last.lastSyncedEtag, lastModified: head.lastModified || last.lastSyncedLastModified }, local);
             this.saveMeta({ lastSyncedAt: Utils.nowIso() });
             this.pendingConflict = null;
             this.status = 'synced';
@@ -5625,7 +5642,7 @@
 
           // Cas B2 : Seul le local a changé -> Push protégé par If-Match
           if (localChanged && !remoteChanged && !pristine) {
-            const up = await this.uploadRemote(this.config, localBytes, this.meta.lastSyncedEtag);
+            const up = await this.uploadRemote(this.config, localBytes, last.lastSyncedEtag);
             if (!up.preconditionFailed) {
               this.agree(up, local);
               this.addLog('ok', `Modifications envoyées (${Utils.formatBytes(localBytes.byteLength)})`);
@@ -5669,7 +5686,7 @@
 
           // Cas B4 : Local ET Distant ont changé -> Conflit !
           if (outdated()) return;
-          await this.handleConflict(DB.exportBytes(), dl.bytes, dl.etag || head.etag, dl.lastModified || head.lastModified, { silent });
+          await this.handleConflict(DB.exportBytes(), dl.bytes, dl.etag || head.etag, dl.lastModified || head.lastModified, last.lastSyncedHash, { silent });
         } catch (err) {
           const msg = this.classifyFetchError(err);
           this.lastError = msg;
@@ -5721,12 +5738,14 @@
         return true;
       },
 
-      async handleConflict(localBytes, remoteBytes, remoteEtag, remoteLastModified, { silent = false } = {}) {
+      /** since : empreinte de la dernière version commune quand la version distante a été lue. */
+      async handleConflict(localBytes, remoteBytes, remoteEtag, remoteLastModified, since, { silent = false } = {}) {
         const conflict = {
           localBytes,
           remoteBytes,
           remoteEtag,
           remoteLastModified,
+          since,
           detectedAt: Utils.nowIso()
         };
         this.pendingConflict = conflict;
@@ -5762,6 +5781,10 @@
           const remoteHash = await this.sha256Hex(conflict.remoteBytes);
           App.flushEditor();
           await Storage.flushSave({ skipAutoPush: true });
+          App.flushEditor();
+          // Conflit déjà résolu dans un autre onglet, par exemple : la version distante lue alors
+          // est dépassée, et son ancien texte l'emporterait sur celui repris de cet onglet.
+          if (this.meta.lastSyncedHash !== conflict.since) { retry = true; return; }
 
           if (choice === 'merge') {
             const freshLocal = DB.exportBytes();
@@ -5829,6 +5852,7 @@
           let reschedule = false;
           if (retry) {
             this.pendingConflict = null;
+            App.closeModal('conflict');
             this.status = 'dirty';
             this.addLog('warn', 'Le fichier distant a encore changé pendant la résolution — nouvelle synchronisation.');
             Utils.toast('Le fichier distant a changé entre-temps : nouvelle synchronisation…', 'warn');
