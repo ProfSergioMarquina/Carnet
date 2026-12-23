@@ -154,6 +154,10 @@ supprime, et une fenêtre privée ou un autre profil n'y ont pas accès :
 exportez régulièrement (« Exporter .sqlite »), utilisez WebDAV, ou passez à
 l'un des deux autres modes.
 
+Plusieurs onglets peuvent rester ouverts : chacun reprend ce qu'un autre
+enregistre. Une même note modifiée dans deux onglets au même moment donne une
+copie de conflit, comme pour une synchronisation.
+
 ### Reprendre des notes existantes
 
 - **Navigateur seul → fichier choisi** (même navigateur, même adresse) :
@@ -218,7 +222,7 @@ l'un des deux autres modes.
   (le sien, sinon celui de sa note), avec le chemin complet
   (« Projets / Client / … ») ; un clic filtre les tâches sur ce dossier.
 - **Rappels** par notifications du navigateur (tâches du jour et en retard,
-  onglet ouvert).
+  onglet ouvert), sur ordinateur comme sur Android ; un clic ouvre la tâche.
 - Vue **Statistiques** : tâches terminées et notes créées par semaine, série
   de jours actifs, avancement par dossier racine.
 
@@ -287,7 +291,9 @@ mettre à jour toutes les machines.
   est fusionnée comme le reste. Une note mise à la corbeille sur une machine
   y est aussi sur les autres ; une restauration ou une destruction faite sur
   l'une s'applique aux autres. Une note modifiée sur une machine après sa
-  suppression sur une autre revient (la modification la plus récente gagne).
+  suppression sur une autre revient (la modification la plus récente gagne) ;
+  modifiée avant, elle reste dans la corbeille avec son dernier texte. Les
+  autres versions du texte vont dans ses révisions.
 - Les notes de la corbeille sont dans la table `notes_trash` du fichier
   `.sqlite` ; elles ne sont pas incluses dans l'export Markdown.
 
@@ -541,6 +547,147 @@ Fichiers ajoutés : `serveur.py`, `lancer-carnet.bat` et
   serveur déjà en marche et en démarrait un autre sur le même fichier.
 - L'élagage des copies de sécurité supprimait d'abord la copie `…-2.sqlite`,
   pourtant la plus récente de deux copies faites dans la même seconde.
+
+## Corrections de la quatrième relecture
+
+**Pertes de données**
+
+- La dernière phrase tapée avant de recharger ou de quitter la page était
+  perdue dans Chrome, Edge et les autres navigateurs fondés sur Chromium :
+  Carnet l'écrivait bien au départ de la page, mais ils abandonnent une
+  écriture IndexedDB quand la page disparaît trop vite. La page est maintenant
+  retenue le temps de l'écriture (quelques centièmes de seconde, un peu plus
+  pour une grosse base).
+- Plusieurs onglets en mode navigateur seul, ou avec `serveur.py` arrêté : le
+  dernier qui enregistrait effaçait tout ce que les autres avaient écrit.
+  Chaque sauvegarde porte maintenant la liste de celles qu'elle a intégrées ;
+  un onglet reprend ou fusionne la version de l'autre avant d'écrire, même si
+  les deux enregistrent au même instant ou si l'un se ferme.
+- Une lecture d'IndexedDB refusée au démarrage passait pour une base absente :
+  une base vide était créée et enregistrée par-dessus la vraie. L'écran de
+  démarrage signale le problème, propose de réessayer, et rien n'est écrit.
+- Stockage du navigateur plein : la copie de sécurité échouait en silence, et
+  « Vide », l'import d'un `.sqlite`, « Forcer Pull », un conflit résolu par la
+  version distante, `serveur.py` relancé avec un autre fichier ou un fichier
+  existant ouvert remplaçaient quand même la base, parfois en annonçant
+  l'ancienne « dans Réglages → Sauvegardes ». Rien n'est plus remplacé sans
+  copie, et le motif s'affiche. « Sauvegarder maintenant » dit aussi quand elle
+  échoue ; garder moins de versions libère de nouveau de la place.
+- « Base enregistrée » s'affichait après Ctrl+S même si le navigateur avait
+  refusé l'enregistrement.
+
+**Synchronisation et fusion**
+
+- L'état de la dernière synchro WebDAV était rangé à part de la base : données
+  du site effacées, ou copie locale refusée faute de place, et la synchro
+  suivante envoyait une base vide ou ancienne par-dessus le fichier distant.
+  Les deux sont maintenant écrits ensemble.
+- La fusion comparait les dates des modifications à celle de la dernière
+  synchro. Un texte écrit sur une autre machine avant cette date mais reçu
+  après, ou venant d'une machine dont l'horloge retarde, était écrasé sans
+  copie de conflit. Elle part maintenant de la dernière version commune aux
+  deux bases (fichier, WebDAV ou onglets) quand elle est connue.
+- Texte complété sur une machine avant que la note soit supprimée sur une
+  autre, ou dans une note supprimée puis revenue : il disparaissait à la
+  fusion. La corbeille garde le dernier texte, et les autres versions passent
+  dans les révisions de la note.
+- `serveur.py` relancé avec `--fichier` sur un autre fichier, import ou
+  restauration pendant un envoi : la base ouverte écrasait le fichier WebDAV,
+  qui en contenait une autre. La synchro demande quoi faire.
+- Un fichier choisi pendant une écriture vers le précédent ne recevait pas la
+  base, et le message d'une écriture refusée par `serveur.py` disparaissait
+  aussitôt.
+- Fusionner deux bases de 1 500 notes figeait la page 8 secondes ; il en faut
+  moins d'une.
+
+**Lecture et affichage du Markdown**
+
+- L'affichage, les étiquettes, les liens et les tâches suivaient chacun leurs
+  propres règles et se contredisaient ; ils partagent maintenant les mêmes.
+  `#cœur` donnait l'étiquette « c », et `` ```x``` `` sur une ligne
+  transformait la suite de la note en bloc de code.
+- Affichage : `2 * 3 * 4` passait en italique, `**a *b***` laissait voir ses
+  astérisques, une adresse contenant des parenthèses perdait la dernière, un
+  lien dont le libellé est du code ou une image affichait un numéro, un `|`
+  dans du code ou dans un `[[lien|alias]]` coupait la cellule d'un tableau, et
+  une liste numérotée `1)` s'affichait comme du texte.
+- Une adresse `javascript:` précédée d'un caractère de contrôle restait
+  cliquable.
+- Un lien relatif (`[plan](doc/plan.pdf)`) remplaçait Carnet par une page
+  d'erreur : il s'ouvre dans un nouvel onglet. Un lien vers `Note.md` ouvre la
+  note de ce nom, et `#titre` mène au titre dans la note.
+- Deux notes de même titre : le lien proposé vers la seconde (`[[Réunion]]`)
+  menait à la première. Il vise maintenant son slug : `[[reunion-2|Réunion]]`.
+
+**Tâches et rappels**
+
+- Remettre « À faire » une tâche de note en cours ou en attente restait sans
+  effet. Cocher une tâche réduite à une étiquette (`#courses`) la doublait, et
+  une seconde date citée dans son texte prenait la place de l'échéance.
+- « Le 2e lundi du mois » avec une date planifiée et une échéance : la date
+  planifiée suivante tombait sur l'échéance qu'on venait d'achever.
+- Trier à la main une liste filtrée faisait passer ses tâches devant toutes les
+  autres.
+- Actions groupées : « +1 j » donnait une échéance à une tâche seulement
+  planifiée, et « Dossier » comptait des tâches de notes qu'il ne déplace pas.
+- Enregistrer une tâche rattachée à une note archivée la détachait de sa note.
+- Une étiquette que la note ne peut pas contenir (« c++ »), saisie dans la
+  fenêtre d'une tâche de note, changeait le titre de la tâche. Elle est
+  refusée.
+- Rappels : Chrome sur Android refuse les notifications créées par une page, et
+  rien ne s'affichait. Elles passent par le service worker.
+
+**Éditeur et listes**
+
+- Juste après une frappe ou un renommage, cliquer sur un dossier ou un
+  rétrolien restait sans effet : la page était réaffichée entre l'appui et le
+  relâchement du bouton.
+- Renommer une note qui se cite elle-même cassait ses propres liens à la frappe
+  suivante.
+- Changer vite de note pouvait laisser l'aperçu de la précédente, ou perdre une
+  image collée encore en cours de lecture.
+- Un filtre sur un dossier ou une étiquette supprimés vidait les listes alors
+  que les menus affichaient « Tous les dossiers ».
+- Barre d'outils : insérer une tâche, un encadré ou un bloc de code sur un
+  texte sélectionné le recopiait en dessous au lieu de le remplacer, et Ctrl+I
+  dans du gras retirait le gras. La table des matières restait sans effet en
+  mode « Édition ».
+- L'autocomplétion `[[` ne proposait pas les alias, et offrait de créer une
+  note qui existait déjà. « Convertir en [[lien]] » cassait un lien, une image,
+  une adresse ou une propriété contenant le titre.
+- Dans les listes déroulantes, un sous-dossier pouvait se lire sous un dossier
+  qui n'est pas le sien.
+
+**Import et export Markdown**
+
+- Deux images de même nom dans des dossiers différents devenaient la même.
+  L'image est cherchée au chemin indiqué, puis au plus près de la note.
+- Images non reprises : noms accentués venus de macOS, adresses entre `<` et
+  `>`, avec un titre, une espace, un `+` ou un `#`. À l'export, un `#` dans le
+  nom d'une image coupait son adresse, et les noms s'allongeaient à chaque
+  aller-retour.
+- Archives `.zip` faites sous Windows et anciens fichiers `.txt` : les accents
+  devenaient « � ». Une archive protégée par un mot de passe est refusée avec
+  un message.
+- Importer un gros dossier chargeait tout son contenu en mémoire ; seules les
+  images citées par les notes sont lues.
+
+**Serveur local (`serveur.py`)**
+
+- Une copie de sécurité interrompue (disque plein, arrêt) comptait parmi celles
+  à garder et chassait les bonnes. Après un recul de l'horloge, plus aucune
+  n'était faite avant que l'heure soit rattrapée.
+- Fichier de notes illisible (verrouillé, disque débranché) : la page annonçait
+  un serveur arrêté. Elle affiche le motif et réessaie.
+- Ctrl+C pendant un enregistrement laissait un fichier temporaire à côté de la
+  base ; l'arrêt attend maintenant la fin de l'écriture.
+- Un envoi refusé pouvait être coupé avant que la page ait lu le motif.
+- `--port` hors limites, ports tous occupés ou page fermée pendant un transfert
+  affichaient des traces d'erreur Python, et `--fichier Notes/` créait un
+  fichier « Notes » au lieu d'un dossier.
+- Un lanceur appelé depuis un autre dossier avec un chemin relatif
+  (`--fichier notes.sqlite`) le cherchait dans le dossier de Carnet, et y
+  ouvrait une base vide.
 
 ## Retrait de la base de démonstration
 

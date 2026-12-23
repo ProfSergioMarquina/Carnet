@@ -785,6 +785,7 @@
       KNOWN_MAX: 500,
       known: {},            // sauvegardes que la base ouverte a intégrées : { onglet: rang de la dernière }
       versions: [],         // dernières versions lues ou enregistrées par cet onglet : { token, stamps }
+      merged: [],           // dernière version de chaque autre onglet fusionnée ici : { token, stamps }
       saves: 0,             // sauvegardes demandées par cet onglet…
       saved: 0,             // … et rang de la dernière réussie
       joining: null,        // reprise en cours de la version d'un autre onglet
@@ -824,10 +825,16 @@
           const reqs = keys.map(key => tx.objectStore(this.STORE_NAME).get(key));
           // Pas de commit() ici : Chromium annonce alors la fin d'une lecture de plus de 1 Mo
           // avant d'en avoir livré le résultat.
-          const drop = () => tx.abort();
+          let dropped = false;
+          const drop = () => { dropped = true; tx.abort(); };
           this.reading.add(drop);
           tx.oncomplete = () => { this.reading.delete(drop); resolve(reqs.map(req => req.result || null)); };
-          tx.onabort = () => { this.reading.delete(drop); reject(tx.error || new Error('Transaction IndexedDB annulée')); };
+          tx.onabort = () => {
+            this.reading.delete(drop);
+            const err = tx.error || new Error('Transaction IndexedDB annulée');
+            err.dropped = dropped;
+            reject(err);
+          };
         });
       },
 
@@ -845,8 +852,8 @@
         return this.putItems([[key, value]]);
       },
 
-      /** Écrit plusieurs clés dans une seule transaction (tout ou rien). */
-      async putItems(entries) {
+      /** Écrit plusieurs clés dans une seule transaction (tout ou rien) ; sent : dès qu'elle est lancée. */
+      async putItems(entries, sent = null) {
         const idb = await this.openIDB();
         return await new Promise((resolve, reject) => {
           const tx = idb.transaction(this.STORE_NAME, 'readwrite');
@@ -857,6 +864,7 @@
           tx.onabort = () => reject(tx.error || new Error('Transaction IndexedDB annulée'));
           // Rien d'autre à y ajouter : valider sans attendre, l'onglet peut se fermer.
           if (typeof tx.commit === 'function') tx.commit();
+          if (sent) sent();
           // Page qui se ferme : Chromium abandonne l'écriture si elle disparaît avant qu'il l'ait
           // transmise (jusqu'à 10 ms pour 300 Ko, 40 ms pour 30 Mo). Retenir la page un instant.
           if (this.closing) {
@@ -1007,7 +1015,7 @@
         const known = Object.fromEntries(Object.entries(this.known).slice(-this.KNOWN_MAX));
         const record = { ...(Primary.base || Primary.keptBase || {}), dav: WebDAV.baseline(), known, token };
         const entries = [[this.KEY, bytes], [this.BASE_KEY, record]];
-        // Annoncée dès le début de l'écriture : les autres onglets la lisent après elle.
+        // Annoncée une fois la transaction commencée : les autres onglets la lisent après elle.
         const announce = () => {
           try { localStorage.setItem(this.LATEST_KEY, token); } catch {}
           Primary.tellTabs({ type: 'cached', token });
@@ -1016,8 +1024,7 @@
           // Les lectures en cours n'aboutiront plus, et retiendraient cette écriture.
           this.reading.forEach(drop => { try { drop(); } catch { /* déjà terminée */ } });
           this.reading.clear();
-          announce();
-          await this.putItems(entries);
+          await this.putItems(entries, announce);
         } else {
           const written = await this.updateItems((stored) => {
             if (stored?.token && !this.includes(record, stored.token)) return null;
@@ -1036,7 +1043,7 @@
         const latest = this.latestToken(), heard = this.heard;
         const [record] = await this.readItems([this.BASE_KEY]);
         if (this.knows(record?.token)) {
-          // Annoncée au début de son écriture, qui passe avant cette lecture : elle a échoué. La
+          // Son écriture, déjà commencée, passe avant cette lecture : elle a donc échoué. La
           // compter parmi les versions intégrées faisait perdre ses modifications à l'autre onglet.
           this.unwritten = latest;
           if (this.heard === heard) this.heard = null;
@@ -1064,6 +1071,10 @@
         let main = null;
         try {
           main = await this.readUnseen();
+        } catch (err) {
+          // Lecture abandonnée par la dernière écriture de la page (putMain), où tout se trouve.
+          if (err?.dropped) return;
+          throw err;
         } finally {
           this.joining = null;
         }
@@ -1085,13 +1096,19 @@
       /** Fusionne la base ouverte avec celle d'un autre onglet, et enregistre le résultat. */
       async mergeTab({ bytes, record }) {
         App.flushEditor();
-        // Dernière version de cet onglet que l'autre a aussi intégrée.
-        const shared = [...this.versions].reverse().find(v => this.includes(record, v.token));
-        const res = DB.smartMergeBytes(DB.exportBytes(), bytes, null, 'Cet onglet', 'Autre onglet', [shared?.stamps, Primary.commonStamps(record)]);
+        // Dernières versions que les deux ont intégrées : une de cet onglet, et celles déjà
+        // fusionnées. Sans celles-ci, un texte reçu de l'autre onglet, puis modifié là-bas
+        // aussitôt, passait pour modifié des deux côtés (copie de conflit inutile).
+        const both = (v) => this.includes(record, v.token);
+        const shared = [[...this.versions].reverse().find(both), ...this.merged.filter(both)];
+        const res = DB.smartMergeBytes(DB.exportBytes(), bytes, null, 'Cet onglet', 'Autre onglet',
+          [...shared.map(v => v?.stamps), Primary.commonStamps(record)]);
         this.adopt(record);
         Primary.adoptBase(record);
         WebDAV.adoptBaseline(record.dav);
         const saving = DB.loadFromUint8(res.bytes);
+        const [tab] = this.parseToken(record.token);
+        this.merged = [...this.merged.filter(v => this.parseToken(v.token)[0] !== tab), { token: record.token, stamps: res.remoteStamps }].slice(-5);
         App.afterDatabaseReplaced();
         const copies = res.stats.conflictCopies;
         if (copies) Utils.toast(`Note modifiée dans deux onglets à la fois : ${copies} copie(s) de conflit`, 'warn');
@@ -11016,7 +11033,7 @@ respond @options 204`
           try {
             // L'export fait précéder le nom d'un identifiant : les noms s'allongeaient à
             // chaque aller-retour. Une date (« 20260115-photo.png ») n'en est pas un.
-            const name = im.dirs[im.dirs.length - 1] === '_attachments' ? im.name.replace(/^(?!\d{8}-)[0-9a-f]{8}-(?=.)/, '') : im.name;
+            const name = im.dirs[im.dirs.length - 1] === '_attachments' ? im.name.replace(/^(?!(?:19|20)\d\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])-)[0-9a-f]{8}-(?=.)/, '') : im.name;
             im.id = DB.addAttachment(name, imgMime(im.name), await im.read());
             added++;
           } catch (err) {
