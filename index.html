@@ -644,7 +644,8 @@
         }
       },
       formatDateLongFr() {
-        return new Date().toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+        const date = new Date().toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+        return date.charAt(0).toUpperCase() + date.slice(1); // la classe « capitalize » en mettait aussi au mois
       },
       copyText(text) {
         const ta = document.createElement('textarea');
@@ -3046,6 +3047,15 @@
         return `{${Object.entries(parts).map(([k, json]) => `"${k}":${json}`).join(',')}}`;
       },
 
+      /** Éléments changés entre deux versions (DB.stamps), avec leur date d'avant (null : nouveau). */
+      changedStamps(before, after) {
+        const from = JSON.parse(before || '{"notes":{},"tasks":{},"folders":{},"deleted":{}}'), to = JSON.parse(after);
+        return Object.fromEntries(Object.keys(to).map(kind => {
+          const ids = Object.keys({ ...from[kind], ...to[kind] }).filter(id => from[kind][id] !== to[kind][id]);
+          return [kind, Object.fromEntries(ids.map(id => [id, from[kind][id] || null]))];
+        }));
+      },
+
       async init(existingBuffer = null) {
         await this.loadEngine();
 
@@ -4832,9 +4842,11 @@
             });
           };
 
-          // D'abord les tâches racines, puis les sous-tâches
+          // D'abord les tâches racines, puis les sous-tâches. Ajoutée ou modifiée d'un côté
+          // pendant que l'autre supprimait sa tâche mère, une sous-tâche devient une tâche
+          // à part entière : elle disparaissait sans trace.
           winningTasks.filter(x => !x.task.parent_task_id).forEach(insertManualTask);
-          winningTasks.filter(x => x.task.parent_task_id && validTaskIds.has(x.task.parent_task_id)).forEach(insertManualTask);
+          winningTasks.filter(x => x.task.parent_task_id).forEach(insertManualTask);
 
           // 5. Fusion des révisions, celles rangées dans la corbeille comprises : les 15
           // dernières de chaque note, vivante ou supprimée (étape 5 ter).
@@ -4994,6 +5006,7 @@
       pendingConflict: null,  // { remoteBytes, remoteEtag, remoteLastModified, localBytes }
       counter: 0,             // Storage.changeCounter de la dernière version envoyée ou reçue
       stamps: null,           // dates (DB.stamps) de la dernière version commune
+      trail: [],              // ce qu'a changé chaque échange récent : { at, sent, was } (voir commonWith)
       epoch: 0,               // change quand la base ouverte est remplacée par une autre
       keptBaseline: null,     // comme baseline(), pour un fichier que cet onglet ne synchronise pas
 
@@ -5007,7 +5020,10 @@
         if (bytes && (!record || record.dav === undefined)) return;
         const at = this.meta.lastSyncedAt; // avancée aussi par une vérification sans rien à échanger
         this.adoptBaseline(bytes ? record.dav : null, { exact: true });
-        if (this.meta.lastSyncedAt && at > this.meta.lastSyncedAt) this.saveMeta({ lastSyncedAt: at });
+        if (this.meta.lastSyncedAt && at > this.meta.lastSyncedAt) {
+          this.trail = this.recentTrail(at);
+          this.saveMeta({ lastSyncedAt: at });
+        }
       },
 
       init() {
@@ -5039,14 +5055,18 @@
       baseline() {
         const m = this.meta;
         if (!m.lastSyncedHash) return this.keptBaseline;
-        return { url: this.getFileUrl(), hash: m.lastSyncedHash, etag: m.lastSyncedEtag, lastModified: m.lastSyncedLastModified, at: m.lastSyncedAt, stamps: this.stamps };
+        return { url: this.getFileUrl(), hash: m.lastSyncedHash, etag: m.lastSyncedEtag, unsure: m.etagUnsure, lastModified: m.lastSyncedLastModified, at: m.lastSyncedAt, stamps: this.stamps, trail: this.trail };
       },
 
       setBaseline(dav) {
         this.keptBaseline = null;
+        if (!dav?.stamps) this.trail = [];
+        else if (dav.trail) this.trail = dav.trail;
+        else if (dav.stamps !== this.stamps) this.trail = [...this.recentTrail(), { at: dav.at, sent: dav.sent, was: DB.changedStamps(this.stamps, dav.stamps) }];
         this.stamps = dav?.stamps || null;
         this.saveMeta({
           lastSyncedEtag: dav?.etag || null,
+          etagUnsure: Boolean(dav?.unsure), // lu après l'envoi : peut-être celui d'un autre poste
           lastSyncedLastModified: dav?.lastModified || null,
           lastSyncedHash: dav?.hash || null,
           lastSyncedAt: dav?.at || null
@@ -5066,6 +5086,49 @@
         this.setBaseline(usable ? best : null);
         // Synchro réglée dans un autre onglet : à rendre telle quelle à la prochaine sauvegarde.
         if (!usable) this.keptBaseline = best;
+      },
+
+      /**
+       * Dates de la dernière version que la base locale et la version distante ont toutes
+       * deux intégrée. C'est la dernière échangée ici, sauf si un autre poste l'a écrasée
+       * sans l'avoir vue : certains serveurs ignorent If-Match (module WebDAV de Nginx), et
+       * deux postes peuvent publier leur première version en même temps. Son texte, pris
+       * pour une nouveauté, remplaçait alors le nôtre.
+       */
+      commonWith(remoteBytes) {
+        const stamps = this.stamps && this.trail.length ? DB.inspectBytes(remoteBytes).stamps : null;
+        if (!stamps) return this.stamps;
+        const remote = JSON.parse(stamps), version = JSON.parse(this.stamps);
+        // Une suppression n'est notée que 90 jours (smartMergeBytes) : au-delà, une absence ne dit plus rien.
+        const limit = new Date(Date.now() - 90 * 24 * 3600 * 1000).toISOString();
+        // Premier échange qu'elle n'a pas vu : il y manque un élément créé alors, ou un autre y est resté comme avant.
+        const first = this.trail.findIndex(({ at, was }) => [['notes', 'note'], ['tasks', 'task'], ['folders', 'folder']]
+          .some(([kind, type]) => Object.entries(was[kind]).some(([id, date]) => (date
+            ? remote[kind][id] === date
+            : at > limit && !remote[kind][id] && !remote.deleted[`${type}:${id}`]))));
+        if (first < 0) return this.stamps;
+        const missed = this.trail.slice(first);
+        Object.keys(version).forEach(kind => Object.keys({ ...version[kind], ...remote[kind] }).forEach(id => {
+          const ours = version[kind][id] || null, theirs = remote[kind][id] || null;
+          if (theirs === ours) return;
+          const steps = missed.filter(({ was }) => id in was[kind]).map(({ sent, was }) => ({ sent, date: was[kind][id] }));
+          const made = steps.find((_, i) => (i + 1 < steps.length ? steps[i + 1].date : ours) === ours);
+          // Resté là-bas comme avant : inchangé. Écrit ici sans y être vu, ou plus ancien là-bas : changé des deux côtés.
+          const date = steps.some(s => s.date === theirs) ? theirs
+            : made?.sent ? made.date
+            : theirs && ours && theirs < ours ? null : ours;
+          if (date) version[kind][id] = date;
+          else delete version[kind][id];
+        }));
+        return JSON.stringify(version);
+      },
+
+      /**
+       * Échanges encore trop récents, à l'heure donnée, pour être sûrs : un envoi commencé
+       * avant eux sur un autre poste pouvait encore les écraser.
+       */
+      recentTrail(now = Utils.nowIso()) {
+        return this.trail.filter(({ at }) => Date.parse(now) - Date.parse(at) < 15 * 60 * 1000);
       },
 
       /** Un autre onglet a synchronisé une version que celui-ci contient aussi. */
@@ -5112,7 +5175,7 @@
           this.status = 'dirty';
           return;
         }
-        this.setBaseline({ etag: remote.etag, lastModified: remote.lastModified, hash: local.hash, at: Utils.nowIso(), stamps: local.stamps });
+        this.setBaseline({ etag: remote.etag, unsure: remote.unsure, lastModified: remote.lastModified, hash: local.hash, at: Utils.nowIso(), stamps: local.stamps, sent: true });
         this.status = 'synced';
         if (!local.token) return; // sauvegarde en attente : elle emportera cet état
         const dav = this.baseline();
@@ -5424,14 +5487,24 @@
 
         let etag = res.headers.get('ETag');
         let lastModified = res.headers.get('Last-Modified');
+        const unsure = !etag; // Nginx et Apache ne le donnent pas en réponse
         if (!etag) {
           try {
             const head = await this.headRemote(cfg);
-            etag = head.etag;
-            lastModified = head.lastModified;
+            // Autre taille : un autre poste a déjà écrit la sienne. Sans ETag, la synchro
+            // suivante comparera les contenus au lieu de croire le fichier inchangé.
+            const ours = !head.size || head.size === uint8.byteLength;
+            etag = ours ? head.etag : null;
+            lastModified = ours ? head.lastModified : null;
           } catch {}
         }
-        return { preconditionFailed: false, status: res.status, etag, lastModified };
+        return { preconditionFailed: false, status: res.status, etag, unsure, lastModified };
+      },
+
+      /** Même version ? Apache marque « faible » (W/) l'ETag d'un fichier écrit il y a moins d'une seconde, puis plus. */
+      sameEtag(a, b) {
+        const bare = (etag) => String(etag || '').replace(/^W\//i, '');
+        return bare(a) === bare(b);
       },
 
       classifyFetchError(err) {
@@ -5603,7 +5676,9 @@
 
           // Cas A : Fichier distant inexistant -> premier envoi
           if (!head.exists) {
-            this.agree(await this.uploadRemote(this.config, localBytes, null), local);
+            const up = await this.uploadRemote(this.config, localBytes, null);
+            // Un autre poste a pu publier au même moment : sans ETag sûr, la synchro suivante compare les contenus.
+            this.agree(up.unsure ? { unsure: true } : up, local);
             this.addLog('ok', `Base initialisée sur WebDAV (${Utils.formatBytes(localBytes.byteLength)})`);
             if (!silent) Utils.toast('Base publiée sur WebDAV', 'success');
             return;
@@ -5612,9 +5687,17 @@
           // Étape 2 : Déterminer si le fichier distant a évolué
           let remoteChanged = true;
           let prefetchedRemote = null;
+          // Un autre poste, actif en ce moment, a pu écrire entre notre envoi et la lecture de son ETag :
+          // comparer les contenus. Chacun se croyait sinon à jour, avec des bases différentes.
+          const unsure = last.etagUnsure && this.recentTrail().some(({ sent }) => !sent);
 
-          if (head.etag && last.lastSyncedEtag) {
-            remoteChanged = head.etag !== last.lastSyncedEtag;
+          if (unsure) {
+            prefetchedRemote = await this.downloadRemote(this.config);
+            const remHash = prefetchedRemote.bytes ? await this.sha256Hex(prefetchedRemote.bytes) : null;
+            remoteChanged = remHash !== last.lastSyncedHash;
+            if (!remoteChanged) this.saveMeta({ etagUnsure: false, lastSyncedEtag: prefetchedRemote.etag || head.etag });
+          } else if (head.etag && last.lastSyncedEtag) {
+            remoteChanged = !this.sameEtag(head.etag, last.lastSyncedEtag);
           } else if (head.lastModified && last.lastSyncedLastModified && !head.etag) {
             remoteChanged = head.lastModified !== last.lastSyncedLastModified;
           } else {
@@ -5639,6 +5722,7 @@
           if (!localChanged && !remoteChanged) {
             // Dernière synchro faite par une version antérieure : dates à compléter.
             if (!this.stamps) this.agree({ etag: head.etag || last.lastSyncedEtag, lastModified: head.lastModified || last.lastSyncedLastModified }, local);
+            this.trail = this.recentTrail(); // le reste est confirmé : toujours sur le serveur
             this.saveMeta({ lastSyncedAt: Utils.nowIso() });
             this.pendingConflict = null;
             this.status = 'synced';
@@ -5648,7 +5732,7 @@
 
           // Cas B2 : Seul le local a changé -> Push protégé par If-Match
           if (localChanged && !remoteChanged && !pristine) {
-            const up = await this.uploadRemote(this.config, localBytes, last.lastSyncedEtag);
+            const up = await this.uploadRemote(this.config, localBytes, head.etag || last.lastSyncedEtag);
             if (!up.preconditionFailed) {
               this.agree(up, local);
               this.addLog('ok', `Modifications envoyées (${Utils.formatBytes(localBytes.byteLength)})`);
@@ -5679,9 +5763,11 @@
             return;
           }
 
-          // Cas B3 : Seul le distant a changé (ou base locale vierge) -> Pull transparent,
-          // sauf si l'utilisateur a modifié la base pendant le transfert.
-          if (!localChanged || pristine) {
+          // Cas B3 : Seul le distant a changé (ou base locale vierge) -> Pull transparent, sauf si
+          // l'utilisateur a modifié la base pendant le transfert, ou si le distant est revenu en arrière.
+          const overwritten = !pristine && this.commonWith(dl.bytes) !== this.stamps;
+          if (overwritten) this.addLog('warn', 'Le fichier distant est revenu en arrière : un autre poste l’a écrasé sans avoir vu la dernière version (serveur sans If-Match ?), ou une sauvegarde a été restaurée.');
+          if (!overwritten && (!localChanged || pristine)) {
             const applied = await this.applyRemoteBytes(localBytes, dl.bytes, dl.etag || head.etag, dl.lastModified || head.lastModified, 'Pull automatique WebDAV', true);
             if (applied) {
               this.addLog('ok', `Mise à jour distante récupérée (${Utils.formatBytes(dl.bytes.byteLength)})`);
@@ -5800,7 +5886,7 @@
               this.meta.lastSyncedAt,
               this.config.deviceName || 'Local',
               'Distant',
-              [this.stamps]
+              [this.commonWith(conflict.remoteBytes)]
             );
             // La base fusionnée a intégré la version distante, même si son envoi échoue :
             // le noter avec elle évite de tout refusionner à la synchro suivante.
@@ -7575,7 +7661,7 @@
           <div class="max-w-5xl mx-auto space-y-6">
             <div class="flex flex-wrap items-end justify-between gap-4">
               <div>
-                <p class="text-xs font-medium text-zinc-500 dark:text-zinc-400 capitalize">${Utils.formatDateLongFr()}</p>
+                <p class="text-xs font-medium text-zinc-500 dark:text-zinc-400">${Utils.formatDateLongFr()}</p>
                 <h1 class="text-2xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100 mt-0.5">Tableau de bord</h1>
               </div>
               <div class="flex items-center gap-2">

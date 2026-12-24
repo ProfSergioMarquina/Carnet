@@ -39,7 +39,9 @@ configurez, contacte votre serveur.
 Pour la synchronisation, le serveur WebDAV doit autoriser le CORS
 (`GET, HEAD, PUT, PROPFIND, OPTIONS`) et exposer `ETag` et `Last-Modified` ;
 des exemples Nginx, Apache et Caddy se trouvent dans la fenêtre des paramètres
-WebDAV.
+WebDAV. Le module WebDAV de Nginx ignore `If-Match` : si deux machines
+modifient la même note au même moment, il peut n'en rester que le dernier
+texte. Apache n'a pas cette limite.
 
 ## Enregistrement des données
 
@@ -597,6 +599,17 @@ Fichiers ajoutés : `serveur.py`, `lancer-carnet.bat` et
 - WebDAV avec deux onglets ouverts : ce que l'un venait d'envoyer manquait à la
   base enregistrée ensuite par l'autre et, Carnet rouvert, la synchro
   l'effaçait du fichier distant sans rien demander.
+- Deux machines qui écrivent au même moment sur un serveur qui ignore
+  `If-Match` (module WebDAV de Nginx), ou qui publient ensemble leur première
+  version : l'une effaçait le texte de l'autre sans rien demander. Carnet
+  reconnaît une version distante qui n'a pas vu le dernier échange, et propose
+  de fusionner au lieu de la reprendre.
+- Serveur WebDAV Apache : après chaque envoi, la modification suivante
+  déclenchait un faux conflit ; même sans modification, le fichier entier était
+  téléchargé pour rien.
+- Une sous-tâche ajoutée ou modifiée sur une machine pendant qu'une autre
+  supprimait sa tâche mère disparaissait. Elle devient une tâche à part
+  entière.
 - Un fichier choisi pendant une écriture vers le précédent ne recevait pas la
   base, et le message d'une écriture refusée par `serveur.py` disparaissait
   aussitôt.
@@ -660,6 +673,8 @@ Fichiers ajoutés : `serveur.py`, `lancer-carnet.bat` et
   une adresse ou une propriété contenant le titre.
 - Dans les listes déroulantes, un sous-dossier pouvait se lire sous un dossier
   qui n'est pas le sien.
+- La date du tableau de bord mettait une majuscule au mois (« Jeudi 24
+  Décembre »).
 
 **Import et export Markdown**
 
