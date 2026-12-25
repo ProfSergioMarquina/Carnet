@@ -50,6 +50,16 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+// Rappel affiché par le service worker (Reminders.notify, sur Android) : un clic revient à Carnet.
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil(self.clients.matchAll({ type: 'window' }).then(([page]) => {
+    if (!page) return self.clients.openWindow('./#view=schedule');
+    page.postMessage({ type: 'rappel', taskId: event.notification.data?.taskId || null });
+    return page.focus();
+  }));
+});
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
